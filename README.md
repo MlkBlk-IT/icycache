@@ -72,6 +72,16 @@
 
 <p align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/icycache/main/docs/mlkblk-banner-v2.svg" width="100%" alt="IcyCache — Malik Belkacemi · MLKBLK-IT" /></p>
 
+
+> **Part of the [MLKBLK-IT ecosystem](https://github.com/MlkBlk-IT)** — local-first AI infrastructure,
+> CPU-only, documented honestly.
+>
+> **Stack:** [IcyLoom](https://github.com/MlkBlk-IT/icy-loom) (MCP tool gateway) ·
+> [Osiris](https://github.com/MlkBlk-IT/osiris) (context engine) ·
+> [KYRX](https://github.com/MlkBlk-IT/kyrx) (agent-fleet coordination) ·
+> [IcyCache](https://github.com/MlkBlk-IT/icycache) (LLM gateway + cache) ·
+> [Loom](https://github.com/MlkBlk-IT/mcp-loom-mcp) (portable context server)
+
 [![version](https://img.shields.io/badge/v0.4.0-ea4335?style=for-the-badge&labelColor=0b1f4d)](https://github.com/MlkBlk-IT/icycache/releases) [![PyPI](https://img.shields.io/pypi/v/icycache?style=flat-square&logo=pypi)](https://pypi.org/project/icycache/) [![npm](https://img.shields.io/npm/v/@mlkblkit/icycache?style=flat-square&logo=npm)](https://www.npmjs.com/package/@mlkblkit/icycache) [![GitHub stars](https://img.shields.io/github/stars/MlkBlk-IT/icycache?style=flat-square)](https://github.com/MlkBlk-IT/icycache/stargazers) ![README views](https://hits.sh/github.com/MlkBlk-IT/icycache.svg?label=README%20views) [![M8ven Score](https://m8ven.ai/badge/mcp/mlkblk-it-mcp-cacheforge-16d3le)](https://m8ven.ai/mcp/mlkblk-it-mcp-cacheforge-16d3le?s=readme)
 
 > **"Forge the cache, not the answer."**
@@ -443,3 +453,10 @@ MIT
 <sub>Original project and documentation by <strong>Malik Belkacemi · MLKBLK-IT</strong> · © 2026</sub>
 
 </div>
+
+
+## Version 0.4.1 (2026-11-23)
+- Shortened tool descriptions for reduced verbosity
+- Added ICC_TOOL_FILTER environment variable for tool subset exposure
+- Lazy-loading of heavy modules via _icc_tool() conditional decorator
+- Binary-only MCP wrapper maintained via bin/icycache-mcp.js
