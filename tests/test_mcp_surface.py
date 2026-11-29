@@ -143,6 +143,7 @@ def test_destructive_tools_require_confirmation():
 def test_downstream_tool_is_registered_with_its_real_schema(monkeypatch):
     """Le tool distant est expose avec le VRAI schema (args decouvrables)."""
     _reset_registry()
+    monkeypatch.setattr(tp, "server_names", lambda: ["fake"])
     monkeypatch.setattr(tp, "list_tools_full", _fake_list_tools_full)
     asyncio.run(icy_mcp.ensure_downstream_tools(timeout=5))
 
@@ -158,12 +159,13 @@ def test_downstream_tool_is_registered_with_its_real_schema(monkeypatch):
 
 def test_downstream_tool_is_callable(monkeypatch):
     _reset_registry()
+    monkeypatch.setattr(tp, "server_names", lambda: ["fake"])
     monkeypatch.setattr(tp, "list_tools_full", _fake_list_tools_full)
     monkeypatch.setattr(tp, "call_tool", _fake_call_tool)
     asyncio.run(icy_mcp.ensure_downstream_tools(timeout=5))
 
     tools = asyncio.run(icy_mcp.mcp.list_tools())
-    name = next(t.name for t in tools if "__" in t.name)
+    name = next(t.name for t in tools if t.name == "fake__echo")
     res = asyncio.run(icy_mcp.mcp.call_tool(name, {"text": "hello"}))
     assert res is not None
 
@@ -171,6 +173,7 @@ def test_downstream_tool_is_callable(monkeypatch):
 def test_unreachable_server_does_not_break_the_mcp(monkeypatch):
     """Un serveur mort est ignore : le MCP reste utilisable."""
     _reset_registry()
+    monkeypatch.setattr(tp, "server_names", lambda: ["fake"])
 
     async def _boom(server, timeout=60.0):
         raise RuntimeError("serveur injoignable")

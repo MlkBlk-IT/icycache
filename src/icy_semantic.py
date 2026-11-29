@@ -90,20 +90,23 @@ def accepts(query_norm: str, cand: dict, score: float,
     qs = frozenset(query_soft) if query_soft is not None else extract_soft(query_norm)
     cs = frozenset(cand.get("anchors_soft", []))
 
-    # HIGH similarity (>=RELAX): accept even if anchors differ slightly.
-    # Only reject if hard anchors CONFLICT (both have some but none overlap).
+    # HIGH similarity (>=RELAX): accept only if anchors don't CONFLICT.
+    # Hard anchors: reject if they differ at all (exact match required).
+    # Soft anchors: reject if candidate has soft anchors that are NOT in query's soft anchors.
     if score >= RELAX:
-        if qh and ch and not (qh & ch):
-            return False  # conflicting numbers/paths — different question
+        if ch != qh:
+            return False  # hard anchors differ — different question
+        if cs and not cs.issubset(qs):
+            return False  # candidate has entities not in query — different entity
         return True
 
-    # MEDIUM similarity (>=HARD_MIN): require shared context
-    if qs and cs and (qs & cs):
-        return True
-    if not qh and not ch:
-        return True  # no hard anchors either side — trust the embedding
-
-    return qh == ch or bool(qh & ch)
+    # MEDIUM similarity (>=HARD_MIN): require shared context.
+    # Hard anchors must match exactly. Soft anchors: candidate must be subset of query.
+    if ch != qh:
+        return False  # hard anchors differ
+    if cs and not cs.issubset(qs):
+        return False  # candidate entities not in query
+    return True
 
 
 # ---- Embedder (auto-discovery LM Studio) ------------------------------------
@@ -295,34 +298,26 @@ def semantic_scope(body: Dict[str, Any], upstream: str, path: str, kind: str = "
     semantique qui traverserait l'upstream pourrait donc rejouer la reponse
     d'un autre modele. C'est le cache CONTEXTUEL (L2, server.build_contextual_key)
     qui joue le role transversal, protege par la trace des outils.
-
-    Inclut un hash des tools disponibles pour eviter les faux positifs entre
-    sets d'outils differents (meme question, tools differents = reponse differente).
     """
     scope = {"upstream": upstream, "path": path, "kind": kind, "sys": system_digest(body)}
     for f in _SCOPE_FIELDS:
         if isinstance(body, dict) and f in body:
             scope[f] = body[f]
-    # Hash des tools : meme set d'outils requis pour un hit semantique
-    if isinstance(body, dict) and body.get("tools"):
-        scope["tools_hash"] = hashlib.sha256(
-            _canonical(body["tools"]).encode("utf-8")
-        ).hexdigest()[:16]
     return hashlib.sha256(_canonical(scope).encode("utf-8")).hexdigest()[:32]
 
 
 def semantic_eligibility(body: Dict[str, Any]) -> Tuple[bool, str]:
     """(eligible, raison). Refus EXPLICITE, jamais de bypass muet.
 
-    Les tools dans le body = outils DISPONIBLES (pas d'appel). Le modele peut
-    repondre en texte sans les utiliser. On autorise donc le cache sémantique
-    pour les requetes avec tools, mais le scope inclut un hash des tools pour
-    eviter les faux positifs entre sets d'outils differents.
-    On refuse uniquement tool_choice (force l'appel d'outil) et les historiques
-    contenant des tool_calls/tool_call_id (lies a un etat de conversation).
+    Les tools dans le body = outils DISPONIBLES. Mais la presence de tools
+    rend la reponse potentiellement non rejouable (le modele peut les appeler).
+    On refuse donc les requetes avec tools. On refuse aussi tool_choice
+    (force l'appel) et les historiques contenant des tool_calls/tool_call_id.
     """
     if not isinstance(body, dict):
         return False, "body invalide"
+    if body.get("tools"):
+        return False, "tools presents : reponse potentiellement non rejouable"
     if body.get("tool_choice") is not None:
         return False, "tool_choice force : reponse d'outil non rejouable"
     for m in body.get("messages") or []:

@@ -98,8 +98,18 @@ EVENT_NEW_COLS = {"upstream": "TEXT", "client": "TEXT", "cached_tokens": "INTEGE
                   "ctx_hash": "TEXT"}
 
 
-def init_db():
-    conn = _db()
+def init_db(db_file=None):
+    """Cree/complete le schema (cache, events, agent_events, tool_cache).
+
+    Args:
+        db_file: chemin optionnel. Par defaut, la base canonique (`DB_FILE`).
+            Permet a un autre module (ex. icy_mcp) de garantir le MEME schema
+            sur SA base quand elle differe de celle d'icy_core — sans quoi des
+            connexions directes echouent ("no such table: events").
+    """
+    target = Path(db_file) if db_file else DB_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target, timeout=10)
     conn.execute("""CREATE TABLE IF NOT EXISTS cache (
         prompt_hash TEXT PRIMARY KEY, normalized_prompt TEXT, original_prompt TEXT, response TEXT,
         is_stream INTEGER, provider TEXT, model TEXT,

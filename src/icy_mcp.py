@@ -69,6 +69,12 @@ CACHE = CacheStore(
     max_entries=int(CACHE_CFG.get("max_entries", 50000)),
 )
 
+# Garantir le schema COMPLET (events / agent_events / tool_cache) sur NOTRE base.
+# CacheStore ne cree que la table `cache` ; sans cet appel, les connexions directes
+# (get_realtime_tokens, resource_metrics) echouent sur une base ou icy_core.init_db
+# n'a jamais tourne (ex. ICYCACHE_DB different de celui d'icy_core, tests isoles).
+icy_core.init_db(DB_FILE)
+
 # Proxy d'outils (relais vers les serveurs MCP cibles).
 try:
     import tool_proxy as tp
@@ -126,12 +132,12 @@ def get_cache_stats() -> Dict[str, Any]:
     """Etat du cache LLM : entrees, hits, repartition par upstream et par modele.
 
     Returns:
-        dict: {total_entries, total_hits, by_provider, by_model, db_path}
+        dict: {ok, total_entries, total_hits, by_provider, by_model, db_path}
 
     Example:
-        get_cache_stats() -> {"total_entries": 256, "total_hits": 9, ...}
+        get_cache_stats() -> {"ok": true, "total_entries": 256, "total_hits": 9, ...}
     """
-    return CACHE.stats()
+    return {"ok": True, **CACHE.stats()}
 
 
 @mcp.tool()
@@ -531,11 +537,18 @@ def _register_downstream(server: str, tool_name: str, description: str,
         _DOWNSTREAM_REGISTERED.add(exposed)
         return
     fn = _build_tool_fn(server, tool_name, schema)
+    # Enrichir la description si elle est trop courte (contrat agent: Args/Returns)
+    desc = description or f"Outil '{tool_name}' du serveur '{server}'."
+    if len(desc) < 40:
+        props = (schema or {}).get("properties") or {}
+        req = (schema or {}).get("required") or []
+        args_desc = ", ".join([f"{k} ({'required' if k in req else 'optional'})" for k in props.keys()])
+        desc = f"Outil '{tool_name}' du serveur '{server}'. Args: {args_desc or 'aucun'}. Returns: result dict."
     try:
         mcp.add_tool(
             fn,
             name=exposed,
-            description=(description or f"Outil '{tool_name}' du serveur '{server}'."),
+            description=desc,
             annotations=ToolAnnotations(
                 title=f"{server}.{tool_name}",
                 readOnlyHint=not tp._is_write_tool(tool_name),

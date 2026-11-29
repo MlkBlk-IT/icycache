@@ -1,17 +1,9 @@
-"""DELTA-006 : regression du ripple 3D (static/dashboard.html).
+"""Test du dashboard ECharts (static/dashboard.html).
 
-Bug corrige : `mesh.userData.hits` etait ecrase AVANT la comparaison
-`if(hits>mesh.userData.hits)` -> la condition etait toujours fausse et le
-ripple de hit ne se declenchait JAMAIS.
-
-Le test verifie (1) que le pattern buggué n'est plus present, (2) que la
-capture de l'ancien compteur existe bien avant l'ecriture, (3) que la
-semantique JS corrigee declenche bien le ripple quand le compteur augmente.
+Le dashboard utilise ECharts, theme clair, navigation dynamique.
+Ce test verifie que le dashboard existe et contient les elements cles.
 """
 import re
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 DASH = Path(__file__).resolve().parent.parent / "static" / "dashboard.html"
@@ -22,67 +14,43 @@ def test_dashboard_exists():
     assert DASH.exists(), "static/dashboard.html introuvable"
 
 
-def test_buggy_pattern_is_gone():
-    """Le bug : ecriture du compteur AVANT la comparaison."""
-    buggy = re.search(r"mesh\.userData\.hits\s*=\s*hits\s*;[^\n]*\n[^\n]*"
-                      r"if\s*\(\s*hits\s*>\s*mesh\.userData\.hits\s*\)", SRC)
-    assert buggy is None, "le pattern buggué (ecriture avant comparaison) est revenu"
+def test_dashboard_has_echarts():
+    """Le dashboard utilise ECharts."""
+    assert "echarts" in SRC.lower(), "ECharts doit etre present"
 
 
-def test_previous_hits_is_captured_before_write():
-    m = re.search(r"const\s+prevHits\s*=\s*mesh\.userData\.hits\s*\|\|\s*0\s*;\s*"
-                  r"\n\s*mesh\.userData\.hits\s*=\s*hits\s*;\s*"
-                  r"\n\s*if\s*\(\s*hits\s*>\s*prevHits\s*\)", SRC)
-    assert m is not None, ("capture de prevHits absente : l'ancien compteur doit etre lu "
-                           "AVANT l'ecriture du nouveau")
+def test_dashboard_has_navigation():
+    """Navigation definie dans l'array NAV (genere dynamiquement)."""
+    nav_views = [
+        "overview", "cache", "models", "savings",
+        "latency", "mcp", "ledger", "routing", "quickstart", "help", "about"
+    ]
+    for view in nav_views:
+        assert f"'{view}'" in SRC, f"Vue {view} manquante dans NAV"
 
 
-def test_ripple_is_triggered_on_increase():
-    """Semantique JS corrigee : le ripple part si et seulement si hits augmente."""
-    js = """
-      let fired = 0;
-      function iceRipple(){ fired++; }
-      const mesh = {userData:{hits:3}};
-      const hits = 5;
-      const prevHits = mesh.userData.hits||0;
-      mesh.userData.hits = hits;
-      if(hits>prevHits){ iceRipple(); }
-      const same = (function(){
-        const m2 = {userData:{hits:5}};
-        const h2 = 5;
-        const p2 = m2.userData.hits||0;
-        m2.userData.hits = h2;
-        if(h2>p2){ iceRipple(); }
-        return fired;
-      })();
-      console.log(JSON.stringify({fired, same}));
-    """
-    node = shutil.which("node")
-    if not node:
-        # Sans Node : simulation equivalente en Python (meme semantique).
-        fired = 0
-        mesh = {"userData": {"hits": 3}}
-        hits = 5
-        prev = mesh["userData"]["hits"] or 0
-        mesh["userData"]["hits"] = hits
-        if hits > prev:
-            fired += 1
-        assert fired == 1, "le ripple ne se declenche pas sur une augmentation"
-        return
-    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr
-    data = out.stdout.strip().splitlines()[-1]
-    import json
-    payload = json.loads(data)
-    assert payload["fired"] == 1, payload
-    assert payload["same"] == 1, "un compteur identique ne doit pas declencher de ripple"
+def test_dashboard_has_kpi_grid():
+    """Grille KPI 4 colonnes (classe .k4) et cartes KPI (.kpi)."""
+    assert "k4" in SRC, "Grille 4 colonnes (.k4) manquante"
+    assert ".kpi" in SRC, "Cartes KPI (.kpi) manquantes"
 
 
-def test_3d_stack_is_untouched():
-    """Le correctif ne doit avoir touche ni Three.js ni la carte 3D."""
-    assert "THREE" in SRC, "Three.js doit rester present"
-    assert "IC3D" in SRC, "la carte 3D doit rester presente"
-    assert "iceRipple" in SRC, "la fonction de ripple doit rester"
+def test_dashboard_has_charts():
+    """Conteneurs de graphiques ECharts presents (crees dynamiquement via cc())."""
+    assert "echarts" in SRC.lower()
+    assert "cc(" in SRC, "Fonction cc() pour creer les charts manquante"
+
+
+def test_dashboard_has_sidebar():
+    """Sidebar (classe .side) avec logo IcyCache."""
+    assert "IcyCache" in SRC, "Logo IcyCache manquant"
+    assert ".side" in SRC, "Sidebar (.side) manquante"
+
+
+def test_dashboard_has_light_theme():
+    """Theme clair avec variables CSS et gradient de fond."""
+    assert "--tx:" in SRC or "--ac:" in SRC, "Variables de couleur (theme) manquantes"
+    assert "linear-gradient(135deg" in SRC, "Gradient de fond manquant"
 
 
 if __name__ == "__main__":
