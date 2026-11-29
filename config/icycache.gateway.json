@@ -126,7 +126,21 @@
     "semantic_threshold": 0.95,
     "ttl_seconds": 604800,
     "cache_when_temperature_unset": true,
-    "embeddings_ttl_seconds": 604800
+    "embeddings_ttl_seconds": 604800,
+    "contextual": {
+      "_note": "L2 (cle contextuelle) : 'meme question dans le meme etat ?'. La cle exacte hash le corps complet (historique compris) -> 0 hit sur trafic agentique. ctx_window = nombre de messages qui precedent la question et qui entrent dans l'empreinte d'etat ; la trace des outils (appels + resultats) y est TOUJOURS incluse, donc un environnement change invalide la reponse rejouee.",
+      "enabled": true,
+      "ctx_window": 2
+    }
+  },
+  "prefix_cache": {
+    "_note": "Cache de prefixe cote PROVIDER, par upstream. Modes : 'off' | 'prompt_cache_key' (OpenAI-compatible) | 'cache_control' (Anthropic). NVIDIA NIM rejette 'prompt_cache_key' (400 'Unsupported parameter(s): prompt_cache_key') -> reste 'off'. Sonder les autres avec : venv\\Scripts\\python.exe tools\\probe_prefix_cache.py",
+    "default_mode": "off",
+    "history_breakpoint": false,
+    "modes": {
+      "anthropic": "cache_control",
+      "openai": "prompt_cache_key"
+    }
   },
   "loop_guard": {
     "enabled": true,
@@ -265,5 +279,73 @@
     "level": "INFO",
     "file": "logs/app.log",
     "max_size_mb": 10
+  },
+  "enable_semantic": true,
+  "semantic_threshold": 0.85,
+  "token_saver": {
+    "enabled": true,
+    "compress_tools": true,
+    "max_tool_desc_len": 150,
+    "strip_param_defaults": true,
+    "strip_param_examples": true,
+    "strip_schema_metadata": true,
+    "trim_context": true,
+    "max_messages": 60,
+    "dedup_whitespace": true
+  },
+  "routing": {
+    "enabled": true,
+    "mode": "auto",
+    "failure_threshold": 3,
+    "cooldown_s": 30.0,
+    "dedup_max": 256,
+    "model_groups": {
+      "SIMPLE": [
+        "omniroute",
+        "lmstudio",
+        "llm7io",
+        "ollama"
+      ],
+      "MEDIUM": [
+        "omniroute",
+        "groq",
+        "cerebras",
+        "nvidia",
+        "kilo"
+      ],
+      "COMPLEX": [
+        "omniroute",
+        "nous",
+        "vertex",
+        "groq"
+      ]
+    },
+    "weights": {
+      "cost": 0.4,
+      "latency": 0.3,
+      "health": 0.2,
+      "capacity": 0.1
+    },
+    "cost_per_upstream": {
+      "omniroute": 0.0,
+      "lmstudio": 0.0,
+      "ollama": 0.0,
+      "llm7io": 0.0,
+      "groq": 0.0,
+      "cerebras": 0.0,
+      "nvidia": 0.0,
+      "kilo": 0.0,
+      "nous": 0.0,
+      "vertex": 0.0,
+      "huggingface": 0.1,
+      "openrouter": 0.3,
+      "mistral": 0.3,
+      "cloudflare": 0.3,
+      "copilot": 0.3,
+      "ai-gateway": 0.3,
+      "ollama-cloud": 0.3,
+      "openai": 1.0,
+      "anthropic": 1.0
+    }
   }
 }

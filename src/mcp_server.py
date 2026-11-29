@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+
+# LAZY_IMPORTS: heavy modules imported on-demand in proxy functions
+# icc_tool_filter env var can restrict exposed tools: comma-separated names
+
 """
 IcyCache - MCP Bi-Directionnel avec Cache Sémantique/Exact
 Proxy HTTP + MCP Server (dual transport: stdio + SSE)
@@ -23,7 +27,9 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, FileResponse, Response
 import httpx
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+import icy_core  # noqa: E402
+from icy_cache_store import decode_entry, encode_entry  # noqa: E402
+from icy_mcp import CACHE as CANONICAL_CACHE, mcp  # noqa: E402  (serveur MCP canonique)
 from tqdm import tqdm
 
 # === CONFIGURATION ===
@@ -144,158 +150,20 @@ def _get_resilient_upstream(full_url: str, timeout_s: float = 60.0) -> Resilient
     return _RESILIENT_UPSTREAMS[_base]
 
 
-class CacheManager:
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self._init_db()
-    
-    def _init_db(self):
-        """Initialise les tables si nécessaire"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        # Les tables sont déjà créées par le script d'installation
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = [row[0] for row in cursor.fetchall()]
-        conn.close()
-        
-        if 'cache' not in tables:
-            raise RuntimeError("Base de données non initialisée. Exécuter 2-FIX_IcyCache.ps1")
-    
-    def get(self, prompt_hash: str) -> Optional[Dict[str, Any]]:
-        """Récupère une entrée du cache"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT normalized_prompt, original_prompt, response, is_stream, 
-                   provider, model, created_at, access_count
-            FROM cache 
-            WHERE prompt_hash = ? AND created_at >= datetime('now', '-' || ? || ' seconds')
-        """, (prompt_hash, CONFIG.get('cache', {}).get('ttl_seconds', 86400)))
-        
-        row = cursor.fetchone()
-        
-        if row:
-            # Mise à jour du compteur d'accès
-            cursor.execute("""
-                UPDATE cache 
-                SET access_count = access_count + 1, last_accessed = CURRENT_TIMESTAMP
-                WHERE prompt_hash = ?
-            """, (prompt_hash,))
-            conn.commit()
-            
-            conn.close()
-            return {
-                'normalized_prompt': row[0],
-                'original_prompt': row[1],
-                'response': row[2],
-                'is_stream': bool(row[3]),
-                'provider': row[4],
-                'model': row[5],
-                'created_at': row[6],
-                'access_count': row[7] + 1
-            }
-        
-        conn.close()
-        return None
-    
-    def set(self, prompt_hash: str, normalized: str, original: str, 
-            response: str, is_stream: bool, provider: str = None, model: str = None):
-        """Stocke une entrée dans le cache"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            INSERT OR REPLACE INTO cache 
-            (prompt_hash, normalized_prompt, original_prompt, response, is_stream, 
-             provider, model, created_at, last_accessed, access_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
-        """, (prompt_hash, normalized, original, response, is_stream, provider, model))
-        
-        conn.commit()
-        
-
-        # FIX: Rotation du cache (TTL + max_entries)
-        ttl = CONFIG.get('cache', {}).get('ttl_seconds', 86400)
-        max_entries = CONFIG.get('cache', {}).get('max_entries', 10000)
-        
-        # Supprimer les entrées expirées
-        cursor.execute("DELETE FROM cache WHERE created_at < datetime('now', '-' || ? || ' seconds')", (ttl,))
-        
-        # Si on dépasse max_entries, supprimer les plus anciennes
-        count = cursor.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
-        if count >= max_entries:
-            excess = count - max_entries + 1
-            cursor.execute("DELETE FROM cache WHERE prompt_hash IN (SELECT prompt_hash FROM cache ORDER BY last_accessed ASC LIMIT ?)", (excess,))
-            logger.info(f"CACHE ROTATION: Supprimé {excess} entrées anciennes")
-        conn.commit()
-        logger.info(f"CACHE SAVE: {prompt_hash[:8]}... (provider={provider}, model={model})")
-        conn.close()
-    
-    def get_stats(self) -> Dict[str, Any]:
-        """Retourne les statistiques du cache"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute("SELECT COUNT(*) FROM cache")
-        total = cursor.fetchone()[0]
-        
-        cursor.execute("SELECT COALESCE(SUM(access_count - 1), 0) FROM cache")  # access_count démarre à 1 à l'insertion
-        total_hits = cursor.fetchone()[0] or 0
-        
-        cursor.execute("""
-            SELECT provider, COUNT(*) as count 
-            FROM cache 
-            GROUP BY provider
-        """)
-        by_provider = {row[0]: row[1] for row in cursor.fetchall()}
-        
-        conn.close()
-        
-        return {
-            'total_entries': total,
-            'total_hits': total_hits,
-            'by_provider': by_provider,
-            'db_path': str(self.db_path)
-        }
-    
-    def clear(self):
-        """Vide complètement le cache"""
-        conn = sqlite3.connect(self.db_path)
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM cache")
-        conn.commit()
-        conn.close()
-        logger.warning("CACHE CLEARED")
-
 # === INITIALISATION DES COMPOSANTS ===
 normalizer = icy_normalize.get_default_normalizer()
-cache = CacheManager(DB_FILE)
-
-def _init_events():
-    conn = sqlite3.connect(DB_FILE)
-    conn.execute("""CREATE TABLE IF NOT EXISTS events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT DEFAULT CURRENT_TIMESTAMP,
-        kind TEXT NOT NULL, hash TEXT, model_req TEXT, model_real TEXT, stream INTEGER,
-        prompt_tokens INTEGER, completion_tokens INTEGER,
-        saved_prompt INTEGER DEFAULT 0, saved_completion INTEGER DEFAULT 0,
-        latency_ms INTEGER, ttft_ms INTEGER)""")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_hash ON events(hash, kind)")
-    conn.commit(); conn.close()
-_init_events()
+cache = CANONICAL_CACHE
 
 def log_event(kind, h, model_req, model_real, stream, pt=None, ct=None,
               sp=0, sc=0, latency_ms=None, ttft_ms=None):
-    try:
-        conn = sqlite3.connect(DB_FILE)
-        conn.execute("INSERT INTO events (kind,hash,model_req,model_real,stream,prompt_tokens,"
-                     "completion_tokens,saved_prompt,saved_completion,latency_ms,ttft_ms) "
-                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                     (kind, h, model_req, model_real, int(bool(stream)), pt, ct, sp, sc, latency_ms, ttft_ms))
-        conn.commit(); conn.close()
-    except Exception:
-        logger.exception("events insert failed")
+    """DELTA-006 : UN seul ecrivain sur la table `events`.
+
+    Avant, ce module ecrivait ses lignes avec son propre INSERT (11 colonnes)
+    pendant que icy_core ecrivait les siennes (18 colonnes : hit_type,
+    cached_tokens, ctx_hash...) : meme table, deux schemas, deux compteurs.
+    """
+    icy_core.log_event(kind, h, model_req, model_real, stream, pt=pt, ct=ct,
+                       sp=sp, sc=sc, latency_ms=latency_ms, ttft_ms=ttft_ms)
 
 def original_usage(h):
     conn = sqlite3.connect(DB_FILE)
@@ -304,188 +172,12 @@ def original_usage(h):
     conn.close()
     return row
 
-# === MCP SERVER ===
-# Bind explicite depuis la config: mcp.run(transport='sse') seul ignorerait
-# host/port (defaut SDK 127.0.0.1:8000) et exposerait le port sur le LAN.
-mcp = FastMCP(
-    "IcyCache",
-    host=CONFIG['mcp'].get('host', '127.0.0.1'),
-    port=CONFIG['mcp'].get('port', 8081),
-)
-
-@mcp.tool()
-def get_cache_stats() -> Dict[str, Any]:
-    """Retourne les statistiques du cache (hits/misses reels lus dans la table events)"""
-    stats = cache.get_stats()
-    try:
-        conn = sqlite3.connect(DB_FILE)
-        try:
-            kinds = dict(conn.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind").fetchall())
-            sp, sc = conn.execute("SELECT COALESCE(SUM(saved_prompt),0), COALESCE(SUM(saved_completion),0) FROM events").fetchone()
-        finally:
-            conn.close()
-        hits, misses = kinds.get("HIT", 0), kinds.get("MISS", 0)
-        total = sum(kinds.values())
-        stats["requests_hits"] = hits
-        stats["requests_misses"] = misses
-        stats["requests_bypass"] = kinds.get("BYPASS", 0)
-        stats["requests_total"] = total
-        # meme denominateur que /api/metrics (src/server.py) : hits / total.
-        stats["hit_rate_pct"] = round(100.0 * hits / total, 1) if total else None
-        stats["tokens_saved_in"] = sp
-        stats["tokens_saved_out"] = sc
-    except Exception as exc:
-        stats["events_error"] = str(exc)
-    return stats
-
-@mcp.tool()
-def clear_cache(confirm: str) -> str:
-    """Vide le cache (nécessite confirm='FORCE_DELETE')"""
-    if confirm != "FORCE_DELETE":
-        return "ÉCHEC: Utilisez confirm='FORCE_DELETE' pour valider la suppression destructive."
-    
-    cache.clear()
-    return "SUCCÈS: Cache entièrement vidé."
-
-@mcp.tool()
-def normalize_preview(text: str) -> Dict[str, str]:
-    """Prévisualise la normalisation d'un prompt"""
-    normalized = normalizer.normalize(text)
-    return {
-        'original': text,
-        'normalized': normalized,
-        'hash': normalizer.get_hash(normalized)
-    }
-
-
-@mcp.tool()
-def search_cached_prompts(query: str, limit: int = 10) -> list:
-    """Recherche dans les prompts normalisés du cache"""
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    
-    cursor.execute("""
-        SELECT prompt_hash, normalized_prompt, provider, model, created_at, access_count
-        FROM cache
-        WHERE normalized_prompt LIKE ?
-        ORDER BY access_count DESC
-        LIMIT ?
-    """, (f'%{query}%', limit))
-    
-    results = []
-    for row in cursor.fetchall():
-        results.append({
-            'hash': row[0][:8] + '...',
-            'normalized': row[1],
-            'provider': row[2],
-            'model': row[3],
-            'created_at': row[4],
-            'access_count': row[5]
-        })
-    
-    conn.close()
-    return results
-
-
-# === OUTILS DU PROXY D'OUTILS MCP (tool cache + garde anti-boucle) ===
-
-@mcp.tool()
-async def proxy_tool(server: str, tool: str, args: dict = None, client: str = "hermes") -> dict:
-    """Appelle un outil MCP via le proxy IcyCache (cache + garde anti-boucle).
-
-    Routage: Hermes -> IcyCache -> serveur MCP cible (stdio) -> resultat.
-    Cache: cle = hash(serveur, outil, args). Une reponse en cache est renvoyee telle
-    quelle, sans re-executer l'outil (latence ~0, economie = saved_latency_ms).
-    Boucle: meme outil + memes args + memes resultats => bloque par ToolLoopGuard.
-
-    Args:
-        server: nom du serveur (voir list_proxy_servers)
-        tool: nom de l'outil a executer
-        args: arguments de l'outil (dict JSON), optionnel
-        client: identifiant de l'appelant (session agent), optionnel
-
-    Returns:
-        {"ok": true, "cached": false, "latency_ms": 12, "result": ...}
-        {"ok": true, "cached": true, "latency_ms": 0, "saved_latency_ms": 840, "result": ...}
-    """
-    if not TOOL_PROXY_OK:
-        return {"ok": False, "error": "tool_proxy indisponible (voir logs/app.log)"}
-    return await tp.call_tool(server, tool, args, client)
-
-
-@mcp.tool()
-async def proxy_tools(calls: list, client: str = "hermes") -> list:
-    """Appel batch de plusieurs outils MCP via le proxy IcyCache.
-
-    Args:
-        calls: liste de [{"server": "..", "tool": "..", "args": {...}}, ...]
-        client: identifiant de l'appelant, optionnel
-
-    Returns:
-        liste des resultats dans le meme ordre (format identique a proxy_tool)
-    """
-    if not TOOL_PROXY_OK:
-        return [{"ok": False, "error": "tool_proxy indisponible"}]
-    return await tp.batch_call(calls or [], client)
-
-
-@mcp.tool()
-def list_proxy_servers() -> dict:
-    """Liste les serveurs MCP routables via le proxy IcyCache."""
-    if not TOOL_PROXY_OK:
-        return {"ok": False, "error": "tool_proxy indisponible"}
-    names = tp.server_names()
-    return {"ok": True, "servers": names, "count": len(names)}
-
-
-@mcp.tool()
-async def list_proxy_tools(server: str) -> dict:
-    """Liste les outils exposes par un serveur MCP cible (ex: 'github', 'fetch').
-
-    Args:
-        server: nom du serveur (voir list_proxy_servers)
-    """
-    if not TOOL_PROXY_OK:
-        return {"ok": False, "error": "tool_proxy indisponible"}
-    return await tp.list_server_tools(server)
-
-
-@mcp.tool()
-def get_tool_cache_stats() -> dict:
-    """Statistiques du cache d'outils (tool_cache) et des evenements (agent_events)."""
-    if not TOOL_PROXY_OK:
-        return {"ok": False, "error": "tool_proxy indisponible"}
-    return tp.stats()
-
-
-@mcp.tool()
-def clear_tool_cache(confirm: str) -> dict:
-    """Vide le cache d'outils (necessite confirm='FORCE_DELETE')."""
-    if not TOOL_PROXY_OK:
-        return {"ok": False, "error": "tool_proxy indisponible"}
-    if confirm != "FORCE_DELETE":
-        return {"ok": False, "error": "ECHEC: utilisez confirm='FORCE_DELETE' pour valider."}
-    return tp.clear_cache()
-
-
-@mcp.tool()
-async def check_tool_loop(messages: list, warn_after: int = 3, max_cycle: int = 3) -> dict:
-    """Detecte une boucle d'agent dans l'historique de messages (appels d'outils repetee).
-
-    Args:
-        messages: historique de messages (format OpenAI)
-        warn_after: seuil d'alerte (defaut 3)
-        max_cycle: longueur maximale du cycle detecte (defaut 3)
-
-    Returns:
-        {"ok": true, "loop": false} ou {"ok": true, "loop": true, "warning": {...}}
-    """
-    if not TOOL_PROXY_OK:
-        return {"ok": False, "error": "tool_proxy indisponible"}
-    hit = tp.llm_messages_guard(messages, warn_after=warn_after, max_cycle=max_cycle)
-    if hit:
-        return {"ok": True, "loop": True, "warning": hit}
-    return {"ok": True, "loop": False}
+# === MCP SERVER (canonique) ===
+# DELTA-006 : l'instance FastMCP, les tools et le miroir REST vivent dans
+# src/icy_mcp.py (source UNIQUE). Ce module ne fait plus que re-exporter `mcp`
+# pour les lanceurs (tray.py : `from mcp_server import mcp`).
+# Les 11 tools qui dupliquaient ceux de mcp_gateway.py ont disparu : un seul
+# contrat pour l'agent, quelle que soit la surface (MCP ou REST).
 
 # === PROXY HTTP ===
 app = FastAPI(title="IcyCache Proxy", version="1.0.0")
@@ -603,18 +295,18 @@ async def proxy_chat(request: Request):
     if cached:
         logger.info(f"CACHE HIT: {p_hash[:8]}... (access_count={cached['access_count']})")
 
-        # Déballage entrée v2 ({_v:2, message, usage, gen_time_ms}); v1 = message nu
-        saved_usage, gen_time, fin = {}, None, "stop"
-        if not cached['is_stream']:
-            try:
-                _s = json.loads(cached['response'])
-            except json.JSONDecodeError:
-                _s = None
-            if isinstance(_s, dict) and _s.get("_v") == 2:
-                saved_usage = _s.get("usage") or {}
-                gen_time = _s.get("gen_time_ms")
-                fin = _s.get("finish_reason") or "stop"
-                cached['response'] = json.dumps(_s["message"], ensure_ascii=False)
+        # Deballage de l'entree : format canonique v3 (encode_entry), les
+        # anciens v2/v1 restent lisibles (decode_entry les gere).
+        # Avant : seul le v2 etait lu -> une entree ecriture par la gateway
+        # (v3) etait servie telle quelle (enveloppe brute) au client.
+        _entry = decode_entry(cached['response'])
+        saved_usage = _entry.get('usage') or {}
+        gen_time = _entry.get('gen_time_ms')
+        fin = _entry.get('finish_reason') or 'stop'
+        if cached['is_stream']:
+            cached['response'] = _entry.get('sse') or cached['response']
+        else:
+            cached['response'] = json.dumps(_entry.get('message') or {}, ensure_ascii=False)
         try:
             _c = datetime.strptime(cached['created_at'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
             cache_age_sec = int((datetime.now(timezone.utc) - _c).total_seconds())
@@ -846,11 +538,15 @@ async def proxy_chat(request: Request):
         full_response = '\n'.join(accumulated_response)
         if should_cache:
             try:
+                # Format canonique v3 (sse dans le champ "sse") : meme lecture
+                # que pour les reponses non-stream, des deux cotes de la table.
                 cache.set(
                                     prompt_hash=p_hash,
                                     normalized=normalized,
                                     original=user_prompt_text,
-                                    response=full_response,
+                                    response=encode_entry("openai", None, {}, model_real or
+                                                          body.get('model', 'unknown'), "stop",
+                                                          full_response, 0),
                                     is_stream=True,
                                     provider=provider_name,
                                     model=model_real or body.get('model', 'unknown')
@@ -917,10 +613,12 @@ async def proxy_chat(request: Request):
         
         # FIX: Stocker le message complet (gère content ET tool_calls)
         message = resp_json.get('choices', [{}])[0].get('message', {})
-        response_to_cache = json.dumps(
-            {"_v": 2, "message": message, "usage": resp_json.get("usage") or {}, "gen_time_ms": gen_time,
-             "finish_reason": (resp_json.get('choices') or [{}])[0].get('finish_reason')},
-            ensure_ascii=False)
+        # Format canonique v3 : le meme que la gateway (un seul format sur la
+        # table `cache`, donc une seule lecture partout).
+        response_to_cache = encode_entry(
+            "openai", message, resp_json.get("usage") or {},
+            resp_json.get('model') or body.get('model', 'unknown'),
+            (resp_json.get('choices') or [{}])[0].get('finish_reason'), "", gen_time)
 
         if should_cache:
             cache.set(
@@ -1135,15 +833,8 @@ async def api_metrics_series(bucket: str = "hour", hours: int = 24):
 
 
 @app.get("/api/live")
-async def api_live(request: Request, bucket: str = "hour", hours: int = 24):
-    """Flux temps reel (SSE) des metriques IcyCache.
-
-    Le dashboard ne se contente plus d'un polling toutes les 5 s : chaque
-    nouvel evenement proxy est pousse ici en moins d'une seconde, ce qui
-    rend les compteurs, le grafe 3D et le neurone reellement vivants.
-
-    Le client se reconnecte tout seul si la connexion tombe (EventSource).
-    """
+async def api_live(cls, session_id: str = ""):
+    """Flux temps reel (SSE) des metriques IcyCache."""
     async def gen():
         last_sig = None
         last_ping = time.time()
@@ -1215,11 +906,7 @@ async def api_metrics_export(since: str = "", limit: int = 10000):
 
 @app.post("/api/cache-clear")
 async def api_clear_cache(request: Request):
-    """Vide le cache via API (exige X-IcyCache-Confirm: FORCE_DELETE).
-
-    L'ancien nom X-CacheForge-Confirm reste accepte (le dashboard n'a pas encore
-    ete renomme) : les deux entetes sont traitees a l'identique.
-    """
+    """Vide le cache via API (exige X-IcyCache-Confirm: FORCE_DELETE)."""
     confirm = (request.headers.get('x-icycache-confirm')
                or request.headers.get('x-cacheforge-confirm'))
     if confirm != 'FORCE_DELETE':

@@ -72,17 +72,7 @@
 
 <p align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/icycache/main/docs/mlkblk-banner-v5.svg" width="100%" alt="IcyCache — Malik Belkacemi · MLKBLK-IT" /></p>
 
-
-> **Part of the [MLKBLK-IT ecosystem](https://github.com/MlkBlk-IT)** — local-first AI infrastructure,
-> CPU-only, documented honestly.
->
-> **Stack:** [IcyLoom](https://github.com/MlkBlk-IT/icy-loom) (MCP tool gateway) ·
-> [Osiris](https://github.com/MlkBlk-IT/osiris) (context engine) ·
-> [KYRX](https://github.com/MlkBlk-IT/kyrx) (agent-fleet coordination) ·
-> [IcyCache](https://github.com/MlkBlk-IT/icycache) (LLM gateway + cache) ·
-> [Loom](https://github.com/MlkBlk-IT/mcp-loom-mcp) (portable context server)
-
-[![version](https://img.shields.io/badge/v0.4.0-ea4335?style=for-the-badge&labelColor=0b1f4d)](https://github.com/MlkBlk-IT/icycache/releases) [![PyPI](https://img.shields.io/pypi/v/icycache?style=flat-square&logo=pypi)](https://pypi.org/project/icycache/) [![npm](https://img.shields.io/npm/v/@mlkblkit/icycache?style=flat-square&logo=npm)](https://www.npmjs.com/package/@mlkblkit/icycache) [![GitHub stars](https://img.shields.io/github/stars/MlkBlk-IT/icycache?style=flat-square)](https://github.com/MlkBlk-IT/icycache/stargazers) ![README views](https://hits.sh/github.com/MlkBlk-IT/icycache.svg?label=README%20views) [![M8ven Score](https://m8ven.ai/badge/mcp/mlkblk-it-mcp-cacheforge-16d3le)](https://m8ven.ai/mcp/mlkblk-it-mcp-cacheforge-16d3le?s=readme)
+[![version](https://img.shields.io/badge/v0.6.0-ea4335?style=for-the-badge&labelColor=0b1f4d)](https://github.com/MlkBlk-IT/icycache/releases) [![PyPI](https://img.shields.io/pypi/v/icycache?style=flat-square&logo=pypi)](https://pypi.org/project/icycache/) [![npm](https://img.shields.io/npm/v/@mlkblkit/icycache?style=flat-square&logo=npm)](https://www.npmjs.com/package/@mlkblkit/icycache) [![GitHub stars](https://img.shields.io/github/stars/MlkBlk-IT/icycache?style=flat-square)](https://github.com/MlkBlk-IT/icycache/stargazers) ![README views](https://hits.sh/github.com/MlkBlk-IT/icycache.svg?label=README%20views) [![M8ven Score](https://m8ven.ai/badge/mcp/mlkblk-it-mcp-cacheforge-16d3le)](https://m8ven.ai/mcp/mlkblk-it-mcp-cacheforge-16d3le?s=readme)
 
 > **"Forge the cache, not the answer."**
 > HTTP gateway that sits between **any client** and **any upstream** (local or cloud),
@@ -103,6 +93,39 @@
 | 🛡️ hardening | GitHub secret scanning + push protection enabled | repository settings |
 | 🎨 visuals | Unified MLKBLK banner v5 (same design system as the profile) | `docs/mlkblk-banner-v5.svg` |
 | ⚠️ note | Commit SHAs changed with the history rewrite — re-clone, or `git fetch && git reset --hard origin/<branch>` | — |
+## What's new in v0.6.0
+
+| Area | Change |
+|------|--------|
+| **CCR (Compress-Cache-Retrieve)** | Large tool outputs are stored **compressed** (zlib) and a **pointer/hash** is returned instead of the full text; `ccr_recover(id)` reloads the original content on demand. A threshold (8192 bytes) keeps small payloads untouched. Headroom pattern: store + retrieve-on-demand. Verified runtime: `20000 -> 44 bytes`, roundtrip identical. |
+| **Why it matters** | An agent turn that carries a big tool result pays its tokens on every subsequent turn — the CCR store moves that bulk out of the live context to the same SQLite file and hands back a hash. The result is retrievable, never lost. |
+
+Full details in [`PROGRESS.md`](PROGRESS.md).
+
+## What's new in v0.5.0
+
+| Area | Change |
+|------|--------|
+| **Contextual cache (L2)** | New cache level: the key is *"same question in the same state?"* — system + tools + tool trace + context window + normalized question — instead of the full request body. On agent traffic the exact key changes every turn (measured ceiling: **8,9 %**), so this is what actually lifts the hit rate. Replay is refused when the tool trace changes (no stale answer). |
+| **Prefix cache policy** | Provider-side prefix caching is now configured **per upstream** (`prefix_cache.modes`). `prompt_cache_key` is rejected by strict OpenAI-compatible wrappers (NVIDIA NIM → `400 Unsupported parameter(s)`), so a single global switch could never work. `tools/probe_prefix_cache.py` discovers support by execution. |
+| **Anthropic breakpoints** | `cache_control` is no longer set on *every* tool (Hermes sends dozens) — Anthropic accepts **4** breakpoints max. Now: 1 on the last tool + 1 on the system prompt. |
+| **Semantic cache** | The system prompt is no longer embedded with the question (it dominated the cosine and made the threshold meaningless). It is now a *filter* (digest inside the scope). Indexing runs in a bounded pool instead of one thread per response. |
+| **Observability** | HIT responses carry `X-IcyCache-Hit-Type` (`exact` / `normalized` / `contextual` / `semantic`) and `X-IcyCache-Saved-Tokens`. `events.ctx_hash` makes the attainable hit rate measurable on real traffic. |
+| **Tests** | **105 pass** (was 74) — 31 new tests over the contextual key and the prefix-cache policy. End-to-end proof: `tools/e2e_contextual_cache.py` (fake upstream + real gateway). |
+
+Full details in [`PROGRESS.md`](PROGRESS.md).
+
+### Cache levels
+
+| Level | Key | What it replays |
+|-------|-----|-----------------|
+| L0 | provider prefix (`prompt_cache_key` / `cache_control`) | the provider's own KV cache — tokens billed ~0,1× |
+| L1 | full normalized body | byte-identical repeats |
+| L2 | question + state (system, tools, tool trace, window) | the same question asked again in the same state |
+| L3 | semantic | paraphrases (conservative by design) |
+| L4 | tool cache | tool results |
+
+---
 
 ## What's new in v0.4.0
 
@@ -438,6 +461,15 @@ python -m build          # -> dist/icycache-<version>-py3-none-any.whl + .tar.gz
 
 # DELTA-002 suite (semantic cache, upstream recovery, normalization anchors)
 .\venv\Scripts\python.exe -m pytest tests\test_semantic_cache.py tests\test_upstream_recovery.py tests\test_anchors.py -v
+
+# DELTA-005 end-to-end (fake upstream + the real gateway, temp DB, no network)
+.\venv\Scripts\python.exe tools\e2e_contextual_cache.py
+
+# Hit rate on the real database: actual rate + exact ceiling + contextual ceiling
+.\venv\Scripts\python.exe tools\measure_hit_rate.py
+
+# Which upstreams accept prompt_cache_key? (calls external APIs — run it yourself)
+.\venv\Scripts\python.exe tools\probe_prefix_cache.py
 ```
 
 The smoke test touches **neither** the production service (`:8080`) **nor** the dashboard.
@@ -463,10 +495,3 @@ MIT
 <sub>Original project and documentation by <strong>Malik Belkacemi · MLKBLK-IT</strong> · © 2026</sub>
 
 </div>
-
-
-## Version 0.4.1 (2026-11-23)
-- Shortened tool descriptions for reduced verbosity
-- Added ICC_TOOL_FILTER environment variable for tool subset exposure
-- Lazy-loading of heavy modules via _icc_tool() conditional decorator
-- Binary-only MCP wrapper maintained via bin/icycache-mcp.js

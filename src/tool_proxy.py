@@ -150,6 +150,7 @@ from icy_core import (  # noqa: E402
 GUARD = ToolLoopGuard(TOOL_CACHE_CFG)
 
 _TOOL_LIST_CACHE: Dict[str, tuple] = {}
+_TOOL_LIST_FULL_CACHE: Dict[str, tuple] = {}
 _TOOL_LIST_TTL = float(TOOL_PROXY_CFG.get("list_cache_seconds", 30))
 
 
@@ -428,7 +429,8 @@ def _cache_decision(cfg: Dict[str, Any], tool: str) -> bool:
     return True
 
 
-async def _exec(server: str, cfg: Dict[str, Any], tool: str, args: Dict[str, Any]):
+async def _exec(server: str, cfg: Dict[str, Any], tool: str, args: Dict[str, Any],
+                timeout: float = 120.0):
     """Execute l'outil. Session persistante si possible, processus jetable sinon."""
     from mcp import ClientSession
     from mcp.client.stdio import stdio_client
@@ -442,7 +444,7 @@ async def _exec(server: str, cfg: Dict[str, Any], tool: str, args: Dict[str, Any
         if not conn.alive():
             raise RuntimeError("session persistante indisponible")
         started = True
-        res = await asyncio.to_thread(conn.call_tool, tool, args)
+        res = await asyncio.to_thread(conn.call_tool, tool, args, timeout)
         return _content_to_json(res)
     except McpError:
         # Erreur applicative renvoyee par le serveur (outil inconnu, args invalides...):
@@ -498,6 +500,63 @@ async def _list_tools(server: str) -> List[str]:
     return names
 
 
+def _tool_spec(t) -> Dict[str, Any]:
+    """Normalise un objet Tool MCP (client SDK) en spec serialisable."""
+    schema = getattr(t, "inputSchema", None)
+    if schema is None:
+        schema = getattr(t, "input_schema", None)
+    return {
+        "name": getattr(t, "name", "") or "",
+        "description": (getattr(t, "description", "") or "")[:1000],
+        "input_schema": schema or {},
+    }
+
+
+async def _list_tools_full(server: str, timeout: float = 60.0) -> List[Dict[str, Any]]:
+    """Liste les outils du serveur cible AVEC leur schema JSON reel."""
+    now = time.time()
+    hit = _TOOL_LIST_FULL_CACHE.get(server)
+    if hit and now - hit[0] < _TOOL_LIST_TTL:
+        return hit[1]
+
+    from mcp import ClientSession
+    from mcp.client.stdio import stdio_client
+
+    conn = _conn(server)
+    tools: Optional[List[Dict[str, Any]]] = None
+    try:
+        await asyncio.to_thread(conn.start)
+        if conn.alive():
+            listing = await asyncio.to_thread(conn.list_tools, timeout)
+            tools = [_tool_spec(t) for t in (getattr(listing, "tools", None) or [])]
+    except Exception as exc:
+        logger.warning("tool_proxy: liste persistante %s KO (%s), repli jetable", server,
+                       _describe_exc(exc))
+        _drop_conn(server)
+
+    if tools is None:
+        params = _stdio_params(TOOL_SERVERS[server])
+        async with stdio_client(params) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
+                await session.initialize()
+                listing = await session.list_tools()
+                tools = [_tool_spec(t) for t in (getattr(listing, "tools", None) or [])]
+
+    _TOOL_LIST_FULL_CACHE[server] = (now, tools)
+    return tools
+
+
+async def list_tools_full(server: str, timeout: float = 60.0) -> List[Dict[str, Any]]:
+    """API publique : outils d'un serveur cible avec leur schema JSON reel.
+
+    Le schema est ce que l'agent voit : sans lui, il doit deviner les
+    parametres d'un outil qu'il ne connait pas.
+    """
+    if server not in TOOL_SERVERS:
+        raise ValueError(f"serveur inconnu: {server!r} (serveurs: {server_names()})")
+    return await _list_tools_full(server, timeout)
+
+
 async def list_server_tools(server: str) -> Dict[str, Any]:
     if server not in TOOL_SERVERS:
         return {"ok": False, "error": f"serveur inconnu: {server!r}", "servers": server_names()}
@@ -509,9 +568,15 @@ async def list_server_tools(server: str) -> Dict[str, Any]:
 
 
 async def call_tool(server: str, tool: str, args: Any = None,
-                    client: Optional[str] = None) -> Dict[str, Any]:
-    """Appelle un outil MCP via le proxy: cache -> loop guard -> execution -> stockage."""
+                    client: Optional[str] = None,
+                    timeout: float = 120.0) -> Dict[str, Any]:
+    """Appelle un outil MCP via le proxy: cache -> loop guard -> execution -> stockage.
+
+    `timeout` est borne par l'appelant (le tool MCP l'expose) : il est transmis
+    a la session persistante, qui le fait respecter cote serveur MCP.
+    """
     args = args if isinstance(args, dict) else {}
+    timeout = max(1.0, min(float(timeout), 300.0))
     if server not in TOOL_SERVERS:
         return {"ok": False, "error": f"serveur inconnu: {server!r}", "servers": server_names()}
 
@@ -547,7 +612,7 @@ async def call_tool(server: str, tool: str, args: Any = None,
 
     # --- MISS: execution reelle ---
     try:
-        payload = await _exec(server, cfg, tool, args)
+        payload = await _exec(server, cfg, tool, args, timeout)
     except Exception as exc:
         log_agent_event("tool_error", server=server, tool=tool, client=client,
                         args_hash=key,
@@ -587,7 +652,8 @@ async def call_tool(server: str, tool: str, args: Any = None,
 
 
 async def batch_call(calls: List[Dict[str, Any]],
-                     client: Optional[str] = None) -> List[Dict[str, Any]]:
+                     client: Optional[str] = None,
+                     timeout: float = 120.0) -> List[Dict[str, Any]]:
     """Appel batch: [{'server':..,'tool':..,'args':{..}}, ...]."""
     out: List[Dict[str, Any]] = []
     calls = calls or []
@@ -599,7 +665,7 @@ async def batch_call(calls: List[Dict[str, Any]],
             groups.setdefault(str(c.get("server")), []).append(c)
         if len(groups) > 1:
             results = await asyncio.gather(
-                *[call_tool(c.get("server"), c.get("tool"), c.get("args") or {}, client)
+                *[call_tool(c.get("server"), c.get("tool"), c.get("args") or {}, client, timeout)
                   for c in calls],
                 return_exceptions=True)
             for c, r in zip(calls, results):
@@ -614,7 +680,7 @@ async def batch_call(calls: List[Dict[str, Any]],
             out.append({"ok": False, "error": "call invalide (dict attendu)"})
             continue
         out.append(await call_tool(call.get("server"), call.get("tool"),
-                                   call.get("args") or {}, client))
+                                   call.get("args") or {}, client, timeout))
     return out
 
 

@@ -64,10 +64,17 @@ import upstream_utils  # noqa: E402
 from upstream_utils import StreamMeter, mutate, usage_from  # noqa: E402
 from icy_cache_store import CacheStore, decode_entry, encode_entry  # noqa: E402
 import icy_normalize  # noqa: E402
-from icy_normalize import cache_key, normalize_payload  # noqa: E402
+from icy_normalize import cache_key, cache_key_contextual, normalize_payload  # noqa: E402
+import icy_token_saver  # noqa: E402
+import icy_metrics  # noqa: E402
+from starlette.responses import PlainTextResponse  # noqa: E402
 from icy_semantic import (build_semantic_lookup, semantic_eligibility,  # noqa: E402
                            semantic_scope)
 import logging  # noqa: E402
+import icy_health  # noqa: E402
+import icy_dedup  # noqa: E402
+import icy_router  # noqa: E402
+import icy_fallback  # noqa: E402
 
 _log = logging.getLogger("IcyCache.gateway")
 
@@ -86,6 +93,22 @@ TIMEOUT = float(PROXY_CFG.get("timeout", 120))
 CACHE_CFG = CONFIG.get("cache", {})
 CACHE_UNSET_TEMPERATURE = bool(CACHE_CFG.get("cache_when_temperature_unset", True))
 WS_DELTA_INTERVAL = float(GW.get("ws_delta_interval_s", 0.25))
+
+# --- Cache de prefixe cote provider (par upstream) --------------------------
+# La granularite est par upstream : `prompt_cache_key` est rejete (400) par les
+# wrappers OpenAI-compatibles stricts (NVIDIA NIM). Voir
+# upstream_utils.resolve_prefix_mode().
+PREFIX_CFG = CONFIG.get("prefix_cache", {}) or {}
+PREFIX_HISTORY_BREAKPOINT = bool(PREFIX_CFG.get("history_breakpoint", False))
+
+# --- Cache contextuel (L2) ---------------------------------------------------
+# La cle exacte hash le corps complet (historique compris) -> 0 hit sur trafic
+# agentique. La cle contextuelle repond a "meme question dans le meme etat ?".
+# ctx_window = nombre de messages qui precedent la question et qui entrent dans
+# l'empreinte d'etat (la trace des outils y est toujours incluse).
+CONTEXTUAL_CFG = CACHE_CFG.get("contextual", {}) or {}
+CONTEXTUAL_ENABLED = bool(CONTEXTUAL_CFG.get("enabled", True))
+CONTEXTUAL_CTX_WINDOW = int(CONTEXTUAL_CFG.get("ctx_window", 2))
 
 
 # --- Cache semantique (2e niveau) : propriete + precedence EXPLICITES --------
@@ -148,6 +171,16 @@ CACHE = CacheStore(
 
 CLIENT_HEADER = "x-icycache-client"
 
+# --- Phase 2: Smart Router, Health Tracker, Dedup Manager ---
+_ROUTING_CFG = CONFIG.get("routing", {})
+_HEALTH = icy_health.HealthTracker(
+    failure_threshold=int(_ROUTING_CFG.get("failure_threshold", 3)),
+    cooldown_s=float(_ROUTING_CFG.get("cooldown_s", 30.0)),
+)
+_ROUTER = icy_router.SmartRouter(_ROUTING_CFG, UPSTREAMS, _HEALTH)
+_DEDUP = icy_dedup.DedupManager(max_concurrent=int(_ROUTING_CFG.get("dedup_max", 256)))
+_INFLIGHT: Dict[str, Any] = {}  # backward compat
+
 
 # =============================================================================
 # ROUTAGE
@@ -168,6 +201,16 @@ def resolve_upstream(request: Request, body: Optional[Dict[str, Any]] = None,
         val = body.get("upstream")
         if isinstance(val, str) and val.strip():
             return _validate(val.strip().lower(), "body")
+    # Phase 2: Smart routing when enabled and no explicit upstream
+    if _ROUTER.enabled and _ROUTER.mode == "auto" and isinstance(body, dict):
+        available = _upstream_names()
+        selected, src, meta = _ROUTER.select_upstream(body, None, available)
+        if selected and selected in UPSTREAMS:
+            _log.info("ROUTER: selected %s (complexity=%s, score=%.2f)",
+                      selected, (meta or {}).get("complexity", "?"),
+                      (meta or {}).get("selected_score", 0))
+            return _validate(selected, "router")
+
     if DEFAULT_UPSTREAM:
         return _validate(DEFAULT_UPSTREAM, "default")
     raise HTTPException(
@@ -267,47 +310,95 @@ def build_cache_key(body: Dict[str, Any], upstream: str, path: str) -> Tuple[str
     return key, raw
 
 
-def semantic_query(body: Dict[str, Any]) -> Tuple[str, str]:
-    """(texte normalise, texte brut) de TOUTE la requete (systeme + historique).
+def build_contextual_key(body: Dict[str, Any], path: str, kind: str) -> Optional[str]:
+    """Cle contextuelle (L2) : question + etat (system, tools, trace, fenetre).
 
-    On embed la conversation complete, pas seulement le dernier message : un hit
-    semantique base sur le seul dernier tour rejouerait une reponse dans une
-    autre conversation.
+    None si le cache contextuel est desactive ou si la requete n'a pas de
+    question identifiable.
     """
-    parts = []
-    sys_val = body.get("system")
-    if isinstance(sys_val, str):
-        parts.append(sys_val)
-    elif isinstance(sys_val, list):
-        parts.extend(b.get("text", "") for b in sys_val
-                     if isinstance(b, dict) and isinstance(b.get("text"), str))
-    for key in ("messages", "prompt", "input"):
-        val = body.get(key)
-        if isinstance(val, str):
-            parts.append(val)
-        elif isinstance(val, list):
-            for m in val:
-                if not isinstance(m, dict):
-                    continue
-                c = m.get("content")
-                if isinstance(c, str):
-                    parts.append(c)
-                elif isinstance(c, list):
-                    parts.extend(b.get("text", "") for b in c
-                                 if isinstance(b, dict) and isinstance(b.get("text"), str))
-    raw = "\n".join(p for p in parts if p)
-    if not raw.strip():
+    if not CONTEXTUAL_ENABLED:
+        return None
+    try:
+        return cache_key_contextual(body, {"kind": kind, "path": path}, CONTEXTUAL_CTX_WINDOW)
+    except Exception:
+        _log.debug("cle contextuelle non calculable", exc_info=True)
+        return None
+
+
+def store_contextual(ckey_ctx: Optional[str], body: Dict[str, Any], stored: str,
+                     upstream: str, model: Optional[str], raw_hash: str) -> None:
+    """Duplique la reponse sous la cle contextuelle.
+
+    Refus explicite : une reponse portant des tool_calls n'est PAS rejouable
+    (elle est liee a un etat de conversation precise).
+    """
+    if not ckey_ctx:
+        return
+    try:
+        entry = decode_entry(stored)
+        msg = entry.get("message") or {}
+        if msg.get("tool_calls"):
+            return
+        prompt = display_prompt(body)
+        CACHE.set(ckey_ctx, icy_normalize.get_default_normalizer().normalize(prompt),
+                  prompt, stored, False, upstream, model, raw_hash, key_type="contextual")
+    except Exception:
+        _log.debug("CACHE.set (contextuel) a echoue", exc_info=True)
+
+
+def semantic_query(body: Dict[str, Any]) -> Tuple[str, str]:
+    """(texte normalise, texte brut) de la QUESTION (dernier message user).
+
+    DELTA-005 : le system prompt n'est PLUS dans le vecteur. Il est constant
+    sur une session et volume 10 a 100 fois la question : il dominait le
+    cosinus, ce qui rendait le seuil (0,75) non discriminant — des questions
+    sans rapport se ressemblaient, et le cache semantique pouvait repondre a
+    cote. Le system prompt sert maintenant de FILTRE (empreinte dans le scope),
+    pas de vecteur.
+    """
+    # Extraire UNIQUEMENT le dernier message user (pas l'historique complet)
+    last_user = None
+    msgs = body.get("messages") or []
+    for m in reversed(msgs):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            last_user = c
+        elif isinstance(c, list):
+            last_user = " ".join(b.get("text", "") for b in c
+                                if isinstance(b, dict) and b.get("type") == "text")
+        break
+
+    # Fallback: prompt ou input direct
+    if last_user is None:
+        for key in ("prompt", "input"):
+            val = body.get(key)
+            if isinstance(val, str):
+                last_user = val
+                break
+
+    if not last_user or not last_user.strip():
         return "", ""
-    return icy_normalize.get_default_normalizer().normalize(raw), raw
+    return icy_normalize.get_default_normalizer().normalize(last_user), last_user
 
 
 def semantic_index(body: Dict[str, Any], upstream: str, path: str, kind: str, stored: str) -> None:
-    """Indexe la reponse pour le 2e niveau. Echec = ignore (jamais de panne)."""
+    """Indexe la reponse pour le 2e niveau. Echec = ignore (jamais de panne).
+
+    Ne indexe JAMAIS les reponses contenant des tool_calls : un tool_call est
+    lie a l'etat de conversation et n'est pas rejouable semantiquement.
+    """
     if SEMANTIC is None:
         return
     try:
         ok, _why = semantic_eligibility(body)
         if not ok:
+            return
+        # Ne pas indexer les reponses avec tool_calls (non rejouable)
+        entry = decode_entry(stored)
+        msg = entry.get("message") or {}
+        if msg.get("tool_calls"):
             return
         q_norm, q_raw = semantic_query(body)
         if not q_norm:
@@ -565,13 +656,30 @@ async def run_llm(request: Request, body: Dict[str, Any], path: str, upstream: s
                                                "message": "Boucle d'agent detectee (memes tool calls + memes resultats)."}},
                                     status_code=429)
 
-    # --- D2 : injection cache_control / prompt_cache_key selon l'upstream ---
     out_body = json.loads(json.dumps(body))  # copie profonde (le body original n'est pas touche)
     out_body.pop("upstream", None)
-    injected = mutate(kind, upstream, out_body)
+
+    # --- Token savers (avant cache key pour determinisme) ---
+    _ts_cfg = CONFIG.get("token_saver") or {}
+    out_body, ts_stats = icy_token_saver.apply_token_savers(out_body, _ts_cfg)
+    if ts_stats.get("applied") and ts_stats.get("total_saved_bytes", 0) > 100:
+        _log.info("TOKEN SAVER: tools=%s saved=%dB msgs_trimmed=%s text_saved=%dB",
+                  ts_stats.get("tools_count", 0), ts_stats.get("total_saved_bytes", 0),
+                  ts_stats.get("messages_trimmed", 0), ts_stats.get("text_saved_bytes", 0))
+        icy_metrics.record_tokens_saved(ts_stats.get("total_saved_bytes", 0), source="tools")
+
+    # --- D2 : injection cache_control / prompt_cache_key selon l'upstream ---
+    # APRES les token savers : l'empreinte du prefixe doit correspondre aux
+    # tokens reellement envoyes (les schemas d'outils compresses, l'historique
+    # taille). Avant, la cle etait calculee sur les tools NON compresses.
+    _prefix_mode = upstream_utils.resolve_prefix_mode(
+        upstream, UPSTREAMS.get(upstream) or {}, kind, PREFIX_CFG)
+    injected = mutate(kind, upstream, out_body, mode=_prefix_mode,
+                      history_breakpoint=PREFIX_HISTORY_BREAKPOINT)
 
     cacheable, cache_reason = cacheable_reason(out_body)
     ckey, raw_hash = build_cache_key(out_body, upstream, path)
+    ckey_ctx = build_contextual_key(out_body, path, kind)
     is_chat = path.startswith("/v1/chat/completions") or path.startswith("/v1/messages")
     is_embed = path.startswith("/v1/embeddings")
 
@@ -583,8 +691,22 @@ async def run_llm(request: Request, body: Dict[str, Any], path: str, upstream: s
         if hit:
             # "exact" = payload brut identique ; "normalized" = meme cle apres normalisation
             ht = "exact" if (hit.get("raw_hash") and hit.get("raw_hash") == raw_hash) else "normalized"
+            icy_metrics.record_cache_hit(upstream, body.get("model", ""))
             return serve_hit(hit, body, path, upstream, kind, ckey, raw_hash, t0, lab, req_id,
-                             hit_type=ht)
+                             hit_type=ht, ctx_hash=ckey_ctx)
+
+    # --- HIT contextuel (2e niveau) : meme question, meme etat ---
+    # La cle exacte inclut tout l'historique : sur un client agent elle change
+    # a chaque tour (0 hit). La cle contextuelle repond a "meme question dans
+    # le meme etat ?". Le rejeu n'a lieu que si l'etat (system, tools, trace des
+    # outils, fenetre de contexte) est identique -> aucune reponse perimee.
+    if cacheable and is_chat and not is_embed and ckey_ctx:
+        hit = CACHE.get(ckey_ctx)
+        if hit:
+            _log.info("CONTEXTUAL HIT %s", ckey_ctx[:12])
+            icy_metrics.record_cache_hit(upstream, body.get("model", ""))
+            return serve_hit(hit, body, path, upstream, kind, ckey, raw_hash, t0, lab, req_id,
+                             hit_type="contextual", ctx_hash=ckey_ctx)
 
     # --- HIT semantique (2e niveau) : UNIQUEMENT apres un miss exact ---
     if cacheable and is_chat and not is_embed:
@@ -604,31 +726,64 @@ async def run_llm(request: Request, body: Dict[str, Any], path: str, upstream: s
                 stored = payload.get("response")
                 if stored:
                     _log.info("SEMANTIC HIT score=%.3f scope=%s", score, sig)
+                    icy_metrics.record_cache_hit(upstream, body.get("model", ""))
                     sem_hit = {"response": stored, "model": payload.get("model"),
                                "created_at": payload.get("created_at"),
                                "access_count": 1, "raw_hash": None}
                     return serve_hit(sem_hit, body, path, upstream, kind, ckey, raw_hash, t0, lab,
-                                     req_id, hit_type="semantic")
+                                     req_id, hit_type="semantic", ctx_hash=ckey_ctx)
             note = "semantic_miss"
 
     # --- MISS ---
+    icy_metrics.record_cache_miss(upstream, body.get("model", ""))
     url = target_url(upstream, path)
     headers = forward_headers(request, upstream, kind)
     if is_stream and kind == "openai":
         out_body["stream_options"] = {**(out_body.get("stream_options") or {}), "include_usage": True}
 
+    # Phase 2: Build fallback chain when routing is enabled
+    _fb_chain = None
+    if _ROUTER.enabled:
+        _fb_names = icy_fallback.build_fallback_chain(upstream, UPSTREAMS)
+        if _fb_names:
+            _fb_chain = {}
+            for u in _fb_names[:3]:  # max 3 fallbacks
+                try:
+                    u_kind = upstream_kind(u)
+                    _fb_chain[u] = (target_url(u, path), forward_headers(request, u, u_kind))
+                except Exception:
+                    pass
+
     if is_stream:
         return await forward_stream(req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
                                     cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
-                                    hit_type=hit_type, note=note)
-    return await forward_json(req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
-                              cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
-                              hit_type=hit_type, note=note)
+                                    hit_type=hit_type, note=note, fallback_chain=_fb_chain,
+                                    ckey_ctx=ckey_ctx)
+    return await _dedup_json(ckey if cacheable else "",
+                             forward_json(req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
+                                          cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
+                                          hit_type=hit_type, note=note, fallback_chain=_fb_chain,
+                                          ckey_ctx=ckey_ctx))
+
+
+def _hit_headers(upstream: str, hit_type: str, sp, sc) -> Dict[str, str]:
+    """Headers exposes au client sur un HIT.
+
+    Le type de hit ("exact" / "normalized" / "contextual" / "semantic") rend le
+    cache auditable depuis le client, et `Saved-Tokens` donne la preuve que le
+    hit a bien economise des tokens (l'usage renvoye vaut 0 cote facturation).
+    """
+    return {
+        "X-IcyCache-Upstream": upstream,
+        "X-IcyCache-Hit": "1",
+        "X-IcyCache-Hit-Type": hit_type or "exact",
+        "X-IcyCache-Saved-Tokens": str((sp or 0) + (sc or 0)),
+    }
 
 
 def serve_hit(hit: Dict[str, Any], body: Dict[str, Any], path: str, upstream: str, kind: str,
               ckey: str, raw_hash: str, t0: float, lab: str, req_id: str,
-              hit_type: str = "exact") -> Response:
+              hit_type: str = "exact", ctx_hash: Optional[str] = None) -> Response:
     """Reponse depuis le cache : tokens sauvegardes = usage reel du premier appel."""
     entry = decode_entry(hit["response"])
     usage = entry.get("usage") or {}
@@ -637,13 +792,15 @@ def serve_hit(hit: Dict[str, Any], body: Dict[str, Any], path: str, upstream: st
     model = entry.get("model") or hit.get("model")
     finish = entry.get("finish_reason") or "stop"
     latency_ms = int((time.perf_counter() - t0) * 1000)
+    icy_metrics.record_request_duration((time.perf_counter() - t0), upstream, cache_hit=True)
 
     if kind == "anthropic":
         sp = usage.get("prompt_tokens")
         sc = usage.get("completion_tokens")
         log_event("HIT", ckey, body.get("model"), model, bool(body.get("stream")),
                   sp=sp, sc=sc, latency_ms=latency_ms, upstream=upstream, client=lab,
-                  cached_tokens=usage.get("cached_tokens"), req_id=req_id, hit_type=hit_type)
+                  cached_tokens=usage.get("cached_tokens"), req_id=req_id, hit_type=hit_type,
+                  ctx_hash=ctx_hash)
         if body.get("stream"):
             return _replay_anthropic_stream(entry, model, finish, usage)
         return JSONResponse(build_anthropic_response(
@@ -652,20 +809,22 @@ def serve_hit(hit: Dict[str, Any], body: Dict[str, Any], path: str, upstream: st
                    "saved_prompt_tokens": sp, "saved_completion_tokens": sc,
                    "cache_age_seconds": _cache_age(hit.get("created_at")),
                    "hit_count": hit.get("access_count", 1),
-                   "original_usage": anthropic_usage_from_norm(usage)}))
+                   "original_usage": anthropic_usage_from_norm(usage)}),
+            headers=_hit_headers(upstream, hit_type, sp, sc))
 
     sp = pt or 0
     sc = ct or 0
     log_event("HIT", ckey, body.get("model"), model, bool(body.get("stream")),
               sp=sp, sc=sc, latency_ms=latency_ms, upstream=upstream, client=lab,
-              cached_tokens=usage.get("cached_tokens"), req_id=req_id, hit_type=hit_type)
+              cached_tokens=usage.get("cached_tokens"), req_id=req_id, hit_type=hit_type,
+              ctx_hash=ctx_hash)
 
     if body.get("stream"):
         sse = entry.get("sse")
         if not sse:
             sse = message_to_sse(entry.get("message") or {}, model, finish)
         return StreamingResponse(_sse_iter(sse), media_type="text/event-stream",
-                                 headers={"X-IcyCache-Upstream": upstream, "X-IcyCache-Hit": "1"})
+                                 headers=_hit_headers(upstream, hit_type, sp, sc))
 
     return JSONResponse(build_openai_response(
         entry.get("message"), model, finish,
@@ -677,7 +836,7 @@ def serve_hit(hit: Dict[str, Any], body: Dict[str, Any], path: str, upstream: st
                "cache_age_seconds": _cache_age(hit.get("created_at")),
                "hit_count": hit.get("access_count", 1),
                "original_usage": usage}),
-        headers={"X-IcyCache-Upstream": upstream, "X-IcyCache-Hit": "1"})
+        headers=_hit_headers(upstream, hit_type, sp, sc))
 
 
 async def _sse_iter(text: str):
@@ -721,18 +880,84 @@ def _replay_anthropic_stream(entry: Dict[str, Any], model: Optional[str], finish
                              headers={"X-IcyCache-Upstream": "cache", "X-IcyCache-Hit": "1"})
 
 
+# ---- In-flight dedup + retry on 429 ------------------------------------------
+# Coalescing: identical concurrent requests share ONE upstream call.
+# Retry: 429 → 1 retry with 1s backoff on same upstream.
+
+_INFLIGHT: Dict[str, Any] = {}  # ckey -> asyncio.Future (non-stream only)
+
+
+async def _dedup_json(ckey: str, coro):
+    """Coalesce identical non-streaming requests via DedupManager."""
+    if not ckey:
+        return await coro
+    return await _DEDUP.coalesce(ckey, lambda: coro)
+
+
+async def _upstream_post_with_retry(client, url, headers, body, upstream,
+                                          max_retries: int = 2):
+    """POST with retry on 429/500/502/503/504 using exponential backoff."""
+    resp = None
+    for attempt in range(max_retries + 1):
+        resp = await client.post(url, json=body, headers=headers)
+        if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
+            delay = min(1.0 * (2 ** attempt), 8.0)
+            _log.warning("%d from %s — retrying in %.1fs (attempt %d/%d)",
+                         resp.status_code, upstream, delay, attempt + 1, max_retries)
+            if resp.status_code == 429:
+                icy_metrics.record_429_retry(upstream)
+            _HEALTH.record_failure(upstream, resp.status_code)
+            await asyncio.sleep(delay)
+            continue
+        break
+    if resp is not None and resp.status_code < 400:
+        _HEALTH.record_success(upstream)
+    return resp
+
+
 async def forward_json(req_id: str, url: str, headers: Dict[str, str], body: Dict[str, Any],
                        upstream: str, kind: str, ckey: str, raw_hash: str, cacheable: bool,
                        cache_reason: str, t0: float, lab: str, path: str, is_chat: bool,
                        is_embed: bool, injected: Optional[str],
-                       hit_type: str = "miss", note: Optional[str] = None):
+                       hit_type: str = "miss", note: Optional[str] = None,
+                       fallback_chain: Optional[Dict[str, Tuple[str, Dict[str, str]]]] = None,
+                       ckey_ctx: Optional[str] = None):
     t_fwd = time.perf_counter()
-    try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            resp = await client.post(url, json=body, headers=headers)
-    except httpx.RequestError as exc:
-        return JSONResponse({"error": {"message": f"upstream unreachable: {exc}", "type": "upstream_error",
-                                       "upstream": upstream}}, status_code=502)
+
+    # Phase 2: Fallback chain support
+    if fallback_chain:
+        _chain = [upstream] + [u for u in fallback_chain if u != upstream]
+        for u_name in _chain:
+            u_url = fallback_chain[u_name][0] if u_name in fallback_chain else url
+            u_headers = fallback_chain[u_name][1] if u_name in fallback_chain else headers
+            try:
+                async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                    resp = await _upstream_post_with_retry(client, u_url, u_headers, body, u_name)
+            except httpx.RequestError as exc:
+                _log.warning("FALLBACK: %s unreachable: %s", u_name, str(exc)[:100])
+                _HEALTH.record_failure(u_name)
+                continue
+            if resp is not None and resp.status_code < 400:
+                if u_name != upstream:
+                    _log.info("FALLBACK: switched from %s to %s", upstream, u_name)
+                    upstream = u_name
+                break
+            if resp is not None and resp.status_code in {429, 500, 502, 503, 504}:
+                _log.warning("FALLBACK: %s returned %d, trying next", u_name, resp.status_code)
+                continue
+            # Non-retryable error (4xx other than 429): return as-is
+            break
+        else:
+            return JSONResponse({"error": {"message": "all upstreams failed (fallback exhausted)",
+                                           "type": "upstream_error", "primary": upstream}},
+                                status_code=502)
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                resp = await _upstream_post_with_retry(client, url, headers, body, upstream)
+        except httpx.RequestError as exc:
+            return JSONResponse({"error": {"message": f"upstream unreachable: {exc}", "type": "upstream_error",
+                                           "upstream": upstream}}, status_code=502)
 
     if resp.status_code >= 400:
         return Response(content=resp.content, status_code=resp.status_code,
@@ -741,6 +966,7 @@ async def forward_json(req_id: str, url: str, headers: Dict[str, str], body: Dic
 
     gen_time = int((time.perf_counter() - t_fwd) * 1000)
     latency_ms = int((time.perf_counter() - t0) * 1000)
+    icy_metrics.record_request_duration((time.perf_counter() - t0), upstream, cache_hit=False)
     try:
         data = resp.json()
     except Exception:
@@ -768,7 +994,7 @@ async def forward_json(req_id: str, url: str, headers: Dict[str, str], body: Dic
               latency_ms=latency_ms, upstream=upstream, client=lab,
               cached_tokens=norm.get("cached_tokens"),
               cache_write_tokens=norm.get("cache_write_tokens"), req_id=req_id,
-              hit_type=hit_type, note=note)
+              hit_type=hit_type, note=note, ctx_hash=ckey_ctx)
 
     if cacheable and (is_chat or is_embed):
         stored = encode_entry(kind, message, norm, model, finish, "", gen_time)
@@ -777,6 +1003,7 @@ async def forward_json(req_id: str, url: str, headers: Dict[str, str], body: Dic
                       display_prompt(body), stored, False, upstream, model, raw_hash)
         except Exception:
             _log.exception("CACHE.set (json) a echoue")
+        store_contextual(ckey_ctx, body, stored, upstream, model, raw_hash)
         if is_chat and not is_embed:
             semantic_index(body, upstream, path, kind, stored)
 
@@ -793,15 +1020,49 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
                          upstream: str, kind: str, ckey: str, raw_hash: str, cacheable: bool,
                          cache_reason: str, t0: float, lab: str, path: str, is_chat: bool,
                          is_embed: bool, injected: Optional[str],
-                         hit_type: str = "miss", note: Optional[str] = None):
+                         hit_type: str = "miss", note: Optional[str] = None,
+                         fallback_chain: Optional[Dict[str, Tuple[str, Dict[str, str]]]] = None,
+                         ckey_ctx: Optional[str] = None):
     t_fwd = time.perf_counter()
     client = httpx.AsyncClient(timeout=TIMEOUT)
-    try:
-        response = await client.send(client.build_request("POST", url, json=body, headers=headers), stream=True)
-    except httpx.RequestError as exc:
+
+    # Phase 2: Fallback chain for streaming
+    # Try primary, then fallbacks. Once streaming starts (200), no more fallback.
+    _chain = [upstream] + [u for u in (fallback_chain or {}) if u != upstream]
+    response = None
+    for _attempt_idx, u_name in enumerate(_chain):
+        u_url = fallback_chain[u_name][0] if (fallback_chain and u_name in fallback_chain) else url
+        u_headers = fallback_chain[u_name][1] if (fallback_chain and u_name in fallback_chain) else headers
+        try:
+            response = await client.send(client.build_request("POST", u_url, json=body, headers=u_headers), stream=True)
+        except httpx.RequestError as exc:
+            _log.warning("STREAM FALLBACK: %s unreachable: %s", u_name, str(exc)[:100])
+            _HEALTH.record_failure(u_name)
+            response = None
+            continue
+
+        # Retry on 429/500/502/503/504 with backoff (same upstream)
+        if response.status_code in {429, 500, 502, 503, 504}:
+            await response.aread()
+            await response.aclose()
+            _log.warning("%d (stream) from %s — trying fallback", response.status_code, u_name)
+            if response.status_code == 429:
+                icy_metrics.record_429_retry(u_name)
+            _HEALTH.record_failure(u_name, response.status_code)
+            response = None
+            continue
+
+        # Success or non-retryable error: use this response
+        if u_name != upstream:
+            _log.info("STREAM FALLBACK: switched from %s to %s", upstream, u_name)
+            upstream = u_name
+        break
+
+    if response is None:
         await client.aclose()
-        return JSONResponse({"error": {"message": f"upstream unreachable: {exc}", "type": "upstream_error",
-                                       "upstream": upstream}}, status_code=502)
+        return JSONResponse({"error": {"message": "all upstreams failed (stream fallback exhausted)",
+                                       "type": "upstream_error", "primary": upstream}},
+                            status_code=502)
 
     if response.status_code >= 400:
         err = await response.aread()
@@ -872,7 +1133,7 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
                   latency_ms=latency_ms, ttft_ms=state["ttft_ms"], upstream=upstream, client=lab,
                   cached_tokens=norm.get("cached_tokens"),
                   cache_write_tokens=norm.get("cache_write_tokens"), req_id=req_id,
-                  hit_type=hit_type, note=note)
+                  hit_type=hit_type, note=note, ctx_hash=ckey_ctx)
 
         _sse_all = "".join(state["sse"])
         _complete = state["ok"] and (("[DONE]" in _sse_all) if kind == "openai"
@@ -891,6 +1152,7 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
                           display_prompt(body), stored, True, upstream, model, raw_hash)
             except Exception:
                 _log.exception("CACHE.set (stream) a echoue")
+            store_contextual(ckey_ctx, body, stored, upstream, model, raw_hash)
             if is_chat and not is_embed:
                 semantic_index(body, upstream, path, kind, stored)
 
@@ -968,11 +1230,40 @@ def _tcp_alive(host: str, port: int, timeout: float = 0.7) -> Tuple[bool, Option
         return False, None
 
 
+@app.get("/api/routing")
+async def api_routing():
+    """Phase 2: routing state, health tracker, dedup stats."""
+    return JSONResponse({
+        "routing": _ROUTER.get_routing_info(),
+        "dedup": _DEDUP.stats(),
+        "fallback": {
+            "retryable_status": list(icy_fallback.RETRYABLE_STATUS),
+            "max_retries_per_upstream": icy_fallback.MAX_RETRIES_PER_UPSTREAM,
+            "max_fallbacks": icy_fallback.MAX_FALLBACKS,
+            "backoff_base_s": icy_fallback.BACKOFF_BASE,
+            "backoff_max_s": icy_fallback.BACKOFF_MAX,
+        },
+    })
+
+
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "service": "IcyCache", "project_root": str(PROJECT_ROOT),
             "cache_stats": CACHE.stats(),
             "upstreams": _upstream_names(), "default_upstream": DEFAULT_UPSTREAM}
+
+
+@app.get("/metrics")
+async def prometheus_metrics():
+    """Prometheus-compatible metrics endpoint for scraping."""
+    # Update gauges from cache stats
+    stats = CACHE.stats()
+    icy_metrics.set_cache_entries(stats.get("total_entries", 0))
+    icy_metrics.set_cache_size_bytes(os.path.getsize(PROJECT_ROOT / "db" / "cache.db") if (PROJECT_ROOT / "db" / "cache.db").exists() else 0)
+    hits = stats.get("total_hits", 0)
+    total = stats.get("total_entries", 0) + hits
+    icy_metrics.set_cache_hit_rate(hits / total if total > 0 else 0.0)
+    return PlainTextResponse(icy_metrics.render_prometheus(), media_type="text/plain; version=0.0.4")
 
 
 @app.get("/api/status")
@@ -1018,6 +1309,68 @@ async def dashboard_stats():
     return JSONResponse({"stats": CACHE.stats(), "target_provider": DEFAULT_UPSTREAM, "prompts": prompts,
                          "upstreams": _upstream_names()},
                         headers={"Cache-Control": "no-store, must-revalidate"})
+
+
+
+@app.get("/api/stats")
+async def api_stats():
+    """Unified cache stats compatible with IcyLoom dashboard.
+
+    Returns the same metrics format as /api/dashboard-stats but with additional
+    fields needed for sync with IcyLoom. Both dashboards will display identical
+    values since they read from the same cache store.
+    """
+    import sqlite3
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        # Total entries in cache
+        total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+        # Total hits
+        hits = conn.execute("SELECT COALESCE(SUM(access_count - 1), 0) FROM cache").fetchone()[0] or 0
+        # Total misses from events table
+        miss = conn.execute("SELECT COALESCE(SUM(CASE WHEN kind='MISS'),0) FROM events").fetchone()[0]
+        # Total bypass from events table
+        bypass = conn.execute("SELECT COALESCE(SUM(CASE WHEN kind='BYPASS'),0) FROM events").fetchone()[0]
+        # Calculate hit rate
+        hit_rate = round(100 * hits / total, 1) if total else 0.0
+        # Get latency stats from events
+        latency_stats = conn.execute("""
+            SELECT COALESCE(AVG(latency_ms),0), COALESCE(MIN(latency_ms),0), COALESCE(MAX(latency_ms),0)
+            FROM events WHERE latency_ms > 0
+        """).fetchone()
+        # Get tokens saved from cache
+        saved_prompt = conn.execute("SELECT COALESCE(SUM(saved_prompt),0) FROM cache").fetchone()[0]
+        saved_completion = conn.execute("SELECT COALESCE(SUM(saved_completion),0) FROM cache").fetchone()[0]
+        # Total tokens spent (in + out)
+        tokens_in_spent = conn.execute("SELECT COALESCE(SUM(prompt_tokens),0) FROM events WHERE kind!='HIT'").fetchone()[0]
+        tokens_out_spent = conn.execute("SELECT COALESCE(SUM(completion_tokens),0) FROM events WHERE kind!='HIT'").fetchone()[0]
+    finally:
+        conn.close()
+    n = total
+    spent = tokens_in_spent + tokens_out_spent
+    saved = saved_prompt + saved_completion
+    pct_saved = round(100 * saved / (saved + spent), 1) if (saved + spent) else 0
+    # Compose response compatible with both dashboards
+    return {
+        "total_entries": total,
+        "total_hits": hits,
+        "total_misses": miss,
+        "total_bypass": bypass,
+        "hit_rate_pct": hit_rate,
+        "latency_ms_avg": latency_stats[0],
+        "latency_ms_min": latency_stats[1],
+        "latency_ms_max": latency_stats[2],
+        "tokens_in_spent": tokens_in_spent,
+        "tokens_out_spent": tokens_out_spent,
+        "tokens_in_saved": saved_prompt,
+        "tokens_out_saved": saved_completion,
+        "pct_saved": pct_saved,
+        "cache_ttl": int(CACHE.ttl_seconds),
+        "cache_max_entries": CACHE.max_entries,
+        "target_provider": DEFAULT_UPSTREAM,
+        "upstreams": _upstream_names(),
+    }
+
 
 
 @app.get("/api/metrics")

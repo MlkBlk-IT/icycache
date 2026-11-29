@@ -13,15 +13,45 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 # Source UNIQUE de la normalisation des nombres (mots-nombres -> chiffres,
 # operateurs verbaux -> symboles). Importee aussi par icy_normalize, qui calcule
 # la cle de cache EXACT : les deux copies divergeaient et les deux cassaient
 # le francais ("plus de details" -> "plus+de details").
 from icy_normalize import normalize_numbers  # noqa: F401
+from icy_normalize import GEN_FIELDS as _SCOPE_FIELDS  # noqa: F401  (source UNIQUE)
+from icy_normalize import system_digest  # noqa: F401
 from icy_lang import extract_soft  # noqa: F401
 
 logger = logging.getLogger("icycache.semantic")
+
+# --- Pool d'indexation (borne) ----------------------------------------------
+# Avant : UN THREAD par reponse (4 568 threads pour 5 088 requetes mesurees).
+# L'indexation est une tache de fond : elle ne doit jamais faire pousser la RAM.
+# Pool fixe de 2 workers + semaphore de 32 places : au-dela, on saute
+# l'indexation (miss silencieux, jamais d'echec de requete).
+_INDEX_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="icy-sem")
+_INDEX_SLOTS = threading.Semaphore(32)
+
+
+def submit_index(fn) -> bool:
+    """Planifie une tache d'indexation en arriere-plan. False si le pool est plein."""
+    if not _INDEX_SLOTS.acquire(blocking=False):
+        return False
+
+    def _wrapped():
+        try:
+            fn()
+        finally:
+            _INDEX_SLOTS.release()
+
+    try:
+        _INDEX_POOL.submit(_wrapped)
+        return True
+    except RuntimeError:
+        _INDEX_SLOTS.release()
+        return False
 
 # ---- Ancres (grounding anti-faux-positif) -----------------------------------
 
@@ -53,55 +83,69 @@ def extract_hard(text: str) -> frozenset[str]:
 
 
 def accepts(query_norm: str, cand: dict, score: float,
-            HARD_MIN: float = 0.95, RELAX: float = 0.97, query_soft=None) -> bool:
+            HARD_MIN: float = 0.75, RELAX: float = 0.82, query_soft=None) -> bool:
     if score < HARD_MIN:
         return False
     qh, ch = extract_hard(query_norm), frozenset(cand.get("anchors_hard", []))
-    if qh != ch:
-        return False
     qs = frozenset(query_soft) if query_soft is not None else extract_soft(query_norm)
     cs = frozenset(cand.get("anchors_soft", []))
-    if qs == cs:
+
+    # HIGH similarity (>=RELAX): accept even if anchors differ slightly.
+    # Only reject if hard anchors CONFLICT (both have some but none overlap).
+    if score >= RELAX:
+        if qh and ch and not (qh & ch):
+            return False  # conflicting numbers/paths — different question
         return True
-    # RELAX : grounding PARTAGE obligatoire. Les ancres hard (nombres, chemins,
-    # URLs, quotes) doivent etre identiques, OU les deux textes doivent partager
-    # au moins une entite forte. Sans ce garde-fou, "Montreal" et "Quebec City"
-    # seraient acceptes a 0.99 de similarite. (Le texte normalise etant en
-    # minuscules, il ne porte AUCUNE ancre soft : sans ce partage, la voie RELAX
-    # ne declencherait plus jamais, ni sur la gateway ni sur le MCP.)
-    if score >= RELAX and (qh or (qs & cs)):
+
+    # MEDIUM similarity (>=HARD_MIN): require shared context
+    if qs and cs and (qs & cs):
         return True
-    return False
+    if not qh and not ch:
+        return True  # no hard anchors either side — trust the embedding
+
+    return qh == ch or bool(qh & ch)
 
 
 # ---- Embedder (auto-discovery LM Studio) ------------------------------------
 
 class Embedder:
-    def __init__(self, base_url: str, model: str | None = None, timeout: float = 10.0):
-        import httpx
-        self._c = httpx.Client(base_url=base_url, timeout=timeout)
-        self._m = model
-        if not self._m:
-            self._m = self._discover_model()
+    """Embedding provider with dimension consistency guarantee.
 
-    def _discover_model(self) -> str:
-        try:
-            r = self._c.get("/v1/models")
-            r.raise_for_status()
-            for m in r.json().get("data", []):
-                mid = m.get("id", "")
-                if "embed" in mid.lower() or "bge" in mid.lower() or "e5" in mid.lower():
-                    return mid
-            # fallback: premier modèle dispo
-            models = r.json().get("data", [])
-            if models:
-                return models[0]["id"]
-        except Exception as e:
-            logger.warning("Embedder auto-discovery failed: %s", e)
-        raise RuntimeError("No embedding model found via /v1/models")
+    When base_url is configured (HTTP mode): uses HTTP ONLY — no fastembed.
+    This prevents dimension mismatch (384d fastembed vs 2560d HTTP) in Qdrant.
+    When no base_url: uses fastembed in-process (zero external server, ~80MB RAM).
+    """
+    _fe_model = None
+    _fe_lock = threading.Lock()
+
+    def __init__(self, base_url: str = "", model: str | None = None, timeout: float = 10.0):
+        self._base_url = base_url
+        self._model_name = model
+        self._http_client = None  # HTTP embedder (used when base_url set)
+        self._http_failed = False  # Track HTTP failures for miss silencieux
+
+    @classmethod
+    def _get_fe(cls):
+        with cls._fe_lock:
+            if cls._fe_model is None:
+                from fastembed import TextEmbedding
+                cls._fe_model = TextEmbedding(model_name="BAAI/bge-small-en-v1.5")
+                logger.info("fastembed loaded: BAAI/bge-small-en-v1.5 (384d, in-process)")
+        return cls._fe_model
 
     def embed(self, text: str) -> list[float]:
-        r = self._c.post("/v1/embeddings", json={"model": self._m, "input": text})
+        # HTTP mode (LM Studio): use exclusively — no fastembed fallback
+        if self._base_url:
+            return self._http_embed(text)
+        # Local mode (no URL): use fastembed only
+        m = self._get_fe()
+        return list(next(m.embed([text])))
+
+    def _http_embed(self, text: str) -> list[float]:
+        if self._http_client is None:
+            import httpx
+            self._http_client = httpx.Client(base_url=self._base_url or "http://127.0.0.1:1234", timeout=10.0)
+        r = self._http_client.post("/v1/embeddings", json={"model": self._model_name or "", "input": text})
         r.raise_for_status()
         v = r.json()["data"][0]["embedding"]
         n = sum(x * x for x in v) ** 0.5 or 1.0
@@ -124,12 +168,20 @@ class SemanticStore:
         try:
             from qdrant_client import QdrantClient, models
             SemanticStore._qdrant = (QdrantClient, models)
-            self._client = QdrantClient(url=self._url)
+            # Local file mode (no external server needed)
+            if self._url and self._url.startswith("http"):
+                logger.info("Qdrant HTTP mode: %s", self._url)
+                self._client = QdrantClient(url=self._url)
+            else:
+                # Local file mode — zero external service
+                local_path = self._url or "D:/IcyCache/db/qdrant_local"
+                logger.info("Qdrant local file mode: %s", local_path)
+                self._client = QdrantClient(path=local_path, force_disable_check_same_thread=True)
         except ImportError:
             logger.info("qdrant-client not installed — semantic cache disabled (miss silencieux)")
             self._client = None
         except Exception as e:
-            logger.warning("Qdrant unreachable: %s — semantic cache disabled", e)
+            logger.warning("Qdrant init failed: %s — semantic cache disabled", e)
             self._client = None
 
     @property
@@ -204,7 +256,7 @@ def index_async(store: SemanticStore, embedder: Embedder, sig: str,
             })
         except Exception:
             pass  # index échoue → pas grave
-    threading.Thread(target=_job, daemon=True).start()
+    submit_index(_job)
 
 # =============================================================================
 # DELTA-003 : cache semantique comme SECOND NIVEAU (gateway HTTP)
@@ -223,10 +275,7 @@ from datetime import datetime, timezone  # noqa: E402
 from typing import Any, Dict, Tuple  # noqa: E402
 
 # Champs de generation qui changent la reponse : ils font partie du scope.
-_SCOPE_FIELDS = ("model", "temperature", "top_p", "seed", "response_format",
-                 "max_tokens", "max_completion_tokens", "n", "stop", "logit_bias",
-                 "frequency_penalty", "presence_penalty", "reasoning_effort",
-                 "logprobs", "top_logprobs")
+# Source UNIQUE : icy_normalize.GEN_FIELDS (importe ci-dessus).
 
 
 def _canonical(obj: Any) -> str:
@@ -234,20 +283,48 @@ def _canonical(obj: Any) -> str:
 
 
 def semantic_scope(body: Dict[str, Any], upstream: str, path: str, kind: str = "openai") -> str:
-    """Signature de perimetre. Un hit semantique ne franchit JAMAIS ce scope."""
-    scope = {"upstream": upstream, "path": path, "kind": kind}
+    """Signature de perimetre. Un hit semantique ne franchit JAMAIS ce scope.
+
+    DELTA-005 : le system prompt s'ajoute au scope (filtre d'equivalence du
+    cadre applicatif), et le vecteur d'embedding ne contient plus que la
+    question (cf. server.semantic_query) : le system prompt, constant et
+    volumineux, dominait le cosinus et rendait le seuil non discriminant.
+
+    L'upstream RESTE dans le scope : un alias de modele (ex. "hermes-free")
+    peut resoudre vers des modeles reels differents selon le provider. Un hit
+    semantique qui traverserait l'upstream pourrait donc rejouer la reponse
+    d'un autre modele. C'est le cache CONTEXTUEL (L2, server.build_contextual_key)
+    qui joue le role transversal, protege par la trace des outils.
+
+    Inclut un hash des tools disponibles pour eviter les faux positifs entre
+    sets d'outils differents (meme question, tools differents = reponse differente).
+    """
+    scope = {"upstream": upstream, "path": path, "kind": kind, "sys": system_digest(body)}
     for f in _SCOPE_FIELDS:
         if isinstance(body, dict) and f in body:
             scope[f] = body[f]
+    # Hash des tools : meme set d'outils requis pour un hit semantique
+    if isinstance(body, dict) and body.get("tools"):
+        scope["tools_hash"] = hashlib.sha256(
+            _canonical(body["tools"]).encode("utf-8")
+        ).hexdigest()[:16]
     return hashlib.sha256(_canonical(scope).encode("utf-8")).hexdigest()[:32]
 
 
 def semantic_eligibility(body: Dict[str, Any]) -> Tuple[bool, str]:
-    """(eligible, raison). Refus EXPLICITE, jamais de bypass muet."""
+    """(eligible, raison). Refus EXPLICITE, jamais de bypass muet.
+
+    Les tools dans le body = outils DISPONIBLES (pas d'appel). Le modele peut
+    repondre en texte sans les utiliser. On autorise donc le cache sémantique
+    pour les requetes avec tools, mais le scope inclut un hash des tools pour
+    eviter les faux positifs entre sets d'outils differents.
+    On refuse uniquement tool_choice (force l'appel d'outil) et les historiques
+    contenant des tool_calls/tool_call_id (lies a un etat de conversation).
+    """
     if not isinstance(body, dict):
         return False, "body invalide"
-    if body.get("tools") or body.get("tool_choice") is not None:
-        return False, "tools/tool_choice : reponse d'outil non rejouable"
+    if body.get("tool_choice") is not None:
+        return False, "tool_choice force : reponse d'outil non rejouable"
     for m in body.get("messages") or []:
         if not isinstance(m, dict):
             continue
@@ -270,8 +347,8 @@ class SemanticLookup:
 
     def __init__(self, cfg: Dict[str, Any], store=None, embedder=None):
         self.cfg = dict(cfg or {})
-        self.threshold = float(self.cfg.get("semantic_threshold", 0.95))
-        self.relax = float(self.cfg.get("semantic_relax_threshold", 0.97))
+        self.threshold = float(self.cfg.get("semantic_threshold", 0.75))
+        self.relax = float(self.cfg.get("semantic_relax_threshold", 0.82))
         self._store = store
         self._embedder = embedder
         self._embedder_failed = False
@@ -335,7 +412,7 @@ class SemanticLookup:
             except Exception:
                 pass  # indexation echouee -> sans grave
 
-        threading.Thread(target=_job, daemon=True).start()
+        submit_index(_job)
 
 
 def build_semantic_lookup(cfg: Dict[str, Any], store=None, embedder=None):
@@ -343,7 +420,9 @@ def build_semantic_lookup(cfg: Dict[str, Any], store=None, embedder=None):
     if not (cfg or {}).get("semantic_enabled", False):
         return None
     try:
-        st = store or SemanticStore(cfg.get("qdrant_url", "http://127.0.0.1:6333"))
+        # qdrant_url peut etre un path local (pas de http) ou une URL HTTP
+        qdrant_loc = cfg.get("qdrant_url", "D:/IcyCache/db/qdrant_local")
+        st = store or SemanticStore(qdrant_loc)
         if not getattr(st, "available", True):
             logger.info("Qdrant indisponible - cache semantique ignore")
             return None
