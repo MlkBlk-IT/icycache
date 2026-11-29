@@ -383,6 +383,8 @@ and checks that only IcyCache remains reachable.
 ## Installation
 
 > **Published:** the repository, PyPI distribution and scoped npm package are available publicly.
+>
+> **Version lag:** PyPI (`icycache`) and npm (`@mlkblkit/icycache`) currently serve 0.3.2. v0.6.0 is released on GitHub; its registry publication is pending.
 > The Python package is `icycache`. The public npm package is scoped as **`@mlkblkit/icycache`**
 > because the unscoped name was unavailable; it exposes both `icycache` and `icycache-mcp`.
 
