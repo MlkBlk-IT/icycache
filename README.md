@@ -70,7 +70,7 @@
 
 # 🔥 IcyCache — Universal LLM Gateway with local cache
 
-<p align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/Mcp-CacheForge/main/docs/mlkblk-banner-v5.svg" width="100%" alt="IcyCache — Malik Belkacemi · MLKBLK-IT" /></p>
+<p align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/icycache/main/docs/mlkblk-banner-v5.svg" width="100%" alt="IcyCache — Malik Belkacemi · MLKBLK-IT" /></p>
 
 
 > **Part of the [MLKBLK-IT ecosystem](https://github.com/MlkBlk-IT)** — local-first AI infrastructure,
@@ -94,15 +94,15 @@
 
 ---
 
-## Nouveautés — 2026-11-28 — Hygiène du dépôt et visuels unifiés
+## What's new — 2026-11-28 — Repository hygiene & unified visuals
 
-| Type | Changement | Preuve |
+| Tag | Change | Evidence |
 |---|---|---|
-| 🔐 sécurité | Scan de secrets sur tout l'historique | gitleaks 8.30.1 · toutes les branches · 0 résultat |
-| 🧹 confidentialité | Historique git assaini : identité d'auteur → noreply GitHub ; détails réseau locaux masqués | vérifié sur clone neuf : 0 occurrence |
-| 🛡️ durcissement | Secret scanning GitHub + push protection activés | paramètres du dépôt |
-| 🎨 visuels | Bannière MLKBLK v5 unifiée (même design system que le profil) | `docs/mlkblk-banner-v5.svg` |
-| ⚠️ note | Les SHA des commits ont changé (réécriture d'historique) — re-cloner ou `git fetch && git reset --hard origin/<branche>` | — |
+| 🔐 security | Full-history secret scan | gitleaks 8.30.1 · all branches · 0 findings |
+| 🧹 privacy | Git history sanitised: author identity → GitHub noreply; local network details redacted | verified on a fresh clone: 0 occurrences |
+| 🛡️ hardening | GitHub secret scanning + push protection enabled | repository settings |
+| 🎨 visuals | Unified MLKBLK banner v5 (same design system as the profile) | `docs/mlkblk-banner-v5.svg` |
+| ⚠️ note | Commit SHAs changed with the history rewrite — re-clone, or `git fetch && git reset --hard origin/<branch>` | — |
 
 ## What's new in v0.4.0
 
