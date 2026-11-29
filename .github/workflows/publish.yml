@@ -33,8 +33,10 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
 
   npm:
-    if: github.event.inputs.npm == 'true' && secrets.NPM_TOKEN != ''
+    if: github.event.inputs.npm == 'true'
     runs-on: ubuntu-latest
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     permissions:
       id-token: write
       contents: read
@@ -44,7 +46,12 @@ jobs:
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
+      - name: Skip notice (no NPM_TOKEN)
+        if: env.NPM_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN absent - npm publish skipped"
+
       - name: Publish to npm
+        if: env.NPM_TOKEN != ''
         run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
