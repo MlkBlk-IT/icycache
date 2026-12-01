@@ -38,8 +38,10 @@
 > ⚠️ **Breaking:** the cache key format changed. The entries already in `db/cache.db` were written with
 > the old normalisation and will never be read again (TTL 30 days, or `DELETE FROM cache; VACUUM;`).
 >
-> ✅ **SWAP DONE — 2026-10-24.** IcyCache was renamed from CacheForge. The **universal multi-upstream gateway**
-> is now the **single active service on `:8080`**, and the historical server holds the MCP layer.
+> ✅ **SWAP DONE — 2026-10-24.** IcyCache was renamed from CacheForge. The **universal multi-upstream gateway** is now the **single active service on `:8080`**, and the historical server holds the MCP layer.
+>
+<div align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/MlkBlk-IT/main/assets/mlkblk-banner-v5.svg" width="100%" alt="MLKBLK — AI infrastructure & agent-platform builder" /></div>
+<p align="center">Part of the <a href="https://github.com/MlkBlk-IT">MLKBLK-IT ecosystem</a> — local-first AI infrastructure.</p>
 > - `src/server.py` → **the gateway** (18 upstreams in `config/icycache.gateway.json`: OmniRoute, LM Studio, Ollama, OpenAI, Anthropic, NVIDIA, Groq, Cerebras, OpenRouter, Kilo, Nous, Copilot, AI Gateway, HuggingFace, Google AI Studio, LLM7.io, Mistral, Cloudflare).
 > - `src/mcp_server.py` → **the MCP layer** (SSE `:8081`, Streamable HTTP `:8084`, stdio).
 > - Both start together via `tray.py`; `:8080` is the single entry point for all LLM traffic.
