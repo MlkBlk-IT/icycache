@@ -86,6 +86,14 @@
 
 ---
 
+## What's new — 2026-12-02 — CI workflow fix, registry transparency & ecosystem sync
+
+| Tag | Change | Evidence |
+|---|---|---|
+| 🔧 CI | Fixed workflow expression: npm publish steps skip cleanly via env when `NPM_TOKEN` is absent | commit `5620dc6` (2026-11-29) |
+| 📦 packaging | Documented PyPI/npm registry version lag (`0.3.2` on registries vs `0.6.0` on GitHub release) | commit `a0cb5e7` (2026-11-29) |
+| 🎨 ecosystem | Unified profile-hosted MLKBLK banner v5 + MLKBLK ecosystem cross-links | commits `7953439`, `7c2708a` (2026-11-30) |
+
 ## What's new — 2026-11-28 — Repository hygiene & unified visuals
 
 | Tag | Change | Evidence |
