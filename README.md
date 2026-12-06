@@ -1,52 +1,74 @@
-> ## ⚠️ NOTICE — The rest of this repository (code, comments, scripts, docs, commits, issues) is written in **French**. Only this README is in English.
->
-> ### v0.4.0 — multilingual semantic anchors + a test suite that runs (2026-11-03)
->
-> **Improvements**
-> - **`pytest tests/` runs again.** It used to exit with code 1 and *zero* output: three test files were
->   scripts, not pytest modules — `test_cacheforge*.py` call `sys.exit()` at import when `CF_BASE` is
->   missing, and `test_prefix_proxy.py` ends with `os._exit()`, which killed the whole pytest process.
->   `granite_live_test.py` matched `*_test.py` and was collected, starting a live LM Studio benchmark
->   during collection.
-> - **The two async tests can pass now** — `pytest-asyncio` was missing from the `dev` extra and from
->   the virtualenv (`async def functions are not natively supported`).
-> - **"plus de" is no longer corrupted.** `normalize_numbers()` replaced `" plus "` with `"+"`
->   everywhere: *"Donne-moi plus de détails"* became *"Donne-moi+de détails"*, changing the cache key
->   **and** the embedding input. Operators are now converted only between two numeric operands, in a
->   single implementation shared by `icy_normalize.py` and `icy_semantic.py`.
-> - **Path anchors no longer swallow every slash** (`"A/B"` → `"/b"`, `"12/24"` → `"/24"`), so two
->   paraphrases can finally share their hard anchors.
-> - **The entity guard is back on the MCP path.** It compared the *normalised* (lower-case) prompt and
->   therefore saw zero soft anchors — *"Montreal"* and *"Quebec City"* were no longer distinguished.
-> - The `RELAX` acceptance path now requires **shared grounding** (identical hard anchors, or one
->   common strong entity), so those two are no longer accepted at 0.99 similarity.
->
-> **What's new**
-> - **A multilingual anchor engine** — `src/icy_lang.py` + `config/lang_profiles.json`, **24 languages**.
->   Casing only marks an entity in *some* languages, so the engine tokenises **per script**
->   (latin / CJK / cyrillic / arabic / devanagari / bengali), detects the language, and applies three
->   casing models: `sentence` (en, fr, es, pt, it, vi, tr — a capitalised word outside a sentence
->   start is an entity), `noun` (de, nl, pl, sv, da, cs, hu, fi, no, ru, uk — **all** nouns are
->   capitalised, so they are filtered), `none` (zh, ja, ko, ar, hi, bn — no casing, only Latin
->   acronyms and CamelCase count).
->   **No language is hardcoded in the source any more — adding one is a single JSON key.**
-> - **Per-language soft anchors on the MCP path**, taken from the raw text.
-> - `tests/conftest.py` isolates the test scripts from pytest collection; `pyproject.toml` gains
->   `[tool.pytest.ini_options]`; `pytest-asyncio` joins the `dev` extra.
-> - **84 tests pass** — the suite was previously unrunnable.
->
-> ⚠️ **Breaking:** the cache key format changed. The entries already in `db/cache.db` were written with
-> the old normalisation and will never be read again (TTL 30 days, or `DELETE FROM cache; VACUUM;`).
->
-> ✅ **SWAP DONE — 2026-10-24.** IcyCache was renamed from CacheForge. The **universal multi-upstream gateway** is now the **single active service on `:8080`**, and the historical server holds the MCP layer.
->
-<div align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/MlkBlk-IT/main/assets/mlkblk-banner-v5.svg" width="100%" alt="MLKBLK — AI infrastructure & agent-platform builder" /></div>
-<p align="center">Part of the <a href="https://github.com/MlkBlk-IT">MLKBLK-IT ecosystem</a> — local-first AI infrastructure.</p>
+<div align="center">
 
-<p align="center">
-  <a href="https://github.com/MlkBlk-IT/icycache/releases"><img src="https://img.shields.io/github/downloads/MlkBlk-IT/icycache/total?style=for-the-badge&logo=github&label=Downloads&labelColor=0b1f4d&color=22c55e" alt="Downloads" /></a>
-  <a href="https://github.com/MlkBlk-IT/icycache"><img src="https://komarev.com/ghpvc/?username=MlkBlk-IT-icycache&style=for-the-badge&color=0ea5e9&label=PAGE+VIEWS&labelColor=0b1f4d" alt="Page Views" /></a>
+<img src="https://raw.githubusercontent.com/MlkBlk-IT/MlkBlk-IT/main/assets/mlkblk-banner-v8.svg" width="100%" alt="MLKBLK — AI Systems Architect · IcyCache" />
+
+<h1>IcyCache</h1>
+
+<p><strong>Universal LLM gateway with local prompt-normalized cache, 24-language semantic anchors &amp; zlib CCR recovery.</strong></p>
+
+<p>
+  <a href="https://github.com/MlkBlk-IT/icycache/releases"><img src="https://img.shields.io/github/v/release/MlkBlk-IT/icycache?style=for-the-badge&logo=github&label=Release&labelColor=0b1f4d&color=4285f4" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/License-MIT-34a853?style=for-the-badge&labelColor=0b1f4d" alt="MIT License" />
+  <img src="https://img.shields.io/badge/Anchors-24_Languages-fbbc04?style=for-the-badge&labelColor=0b1f4d" alt="24 Languages" />
+  <a href="https://github.com/MlkBlk-IT/icycache/releases"><img src="https://img.shields.io/github/downloads/MlkBlk-IT/icycache/total?style=for-the-badge&logo=github&label=Downloads&labelColor=0b1f4d&color=34a853" alt="Downloads" /></a>
+  <a href="https://github.com/MlkBlk-IT/icycache"><img src="https://komarev.com/ghpvc/?username=MlkBlk-IT-icycache&style=for-the-badge&color=4285f4&label=PAGE+VIEWS&labelColor=0b1f4d" alt="Page Views" /></a>
 </p>
+
+</div>
+
+> **Part of the [MLKBLK-IT ecosystem](https://github.com/MlkBlk-IT)** — local-first AI infrastructure, native apps & security, CPU-only, `$0` budget, runtime-verified.
+>
+> **Ecosystem:** [ACT-AI](https://github.com/MlkBlk-IT/ACT-AI) · [Aurora](https://github.com/MlkBlk-IT/aurora-android) · [Smart RAM Booster](https://github.com/MlkBlk-IT/smart-ram-booster) · [Hermes](https://github.com/MlkBlk-IT/hermes-environment) · [KYRX](https://github.com/MlkBlk-IT/kyrx) · [IcyLoom](https://github.com/MlkBlk-IT/icy-loom) · [Osiris](https://github.com/MlkBlk-IT/osiris) · [IcyCache](https://github.com/MlkBlk-IT/icycache)
+
+> ⚠️ **Note:** The rest of this repository (code, comments, scripts, docs, commits, issues) is written in **French**. Only this README is in English.
+
+<details>
+<summary><b>Historical Changelog — v0.4.0 Multilingual Semantic Anchors &amp; Swap Notes</b></summary>
+
+
+### v0.4.0 — multilingual semantic anchors + a test suite that runs (2026-11-03)
+
+**Improvements**
+- **`pytest tests/` runs again.** It used to exit with code 1 and *zero* output: three test files were
+  scripts, not pytest modules — `test_cacheforge*.py` call `sys.exit()` at import when `CF_BASE` is
+  missing, and `test_prefix_proxy.py` ends with `os._exit()`, which killed the whole pytest process.
+  `granite_live_test.py` matched `*_test.py` and was collected, starting a live LM Studio benchmark
+  during collection.
+- **The two async tests can pass now** — `pytest-asyncio` was missing from the `dev` extra and from
+  the virtualenv (`async def functions are not natively supported`).
+- **"plus de" is no longer corrupted.** `normalize_numbers()` replaced `" plus "` with `"+"`
+  everywhere: *"Donne-moi plus de détails"* became *"Donne-moi+de détails"*, changing the cache key
+  **and** the embedding input. Operators are now converted only between two numeric operands, in a
+  single implementation shared by `icy_normalize.py` and `icy_semantic.py`.
+- **Path anchors no longer swallow every slash** (`"A/B"` → `"/b"`, `"12/24"` → `"/24"`), so two
+  paraphrases can finally share their hard anchors.
+- **The entity guard is back on the MCP path.** It compared the *normalised* (lower-case) prompt and
+  therefore saw zero soft anchors — *"Montreal"* and *"Quebec City"* were no longer distinguished.
+- The `RELAX` acceptance path now requires **shared grounding** (identical hard anchors, or one
+  common strong entity), so those two are no longer accepted at 0.99 similarity.
+
+**What's new**
+- **A multilingual anchor engine** — `src/icy_lang.py` + `config/lang_profiles.json`, **24 languages**.
+  Casing only marks an entity in *some* languages, so the engine tokenises **per script**
+  (latin / CJK / cyrillic / arabic / devanagari / bengali), detects the language, and applies three
+  casing models: `sentence` (en, fr, es, pt, it, vi, tr — a capitalised word outside a sentence
+  start is an entity), `noun` (de, nl, pl, sv, da, cs, hu, fi, no, ru, uk — **all** nouns are
+  capitalised, so they are filtered), `none` (zh, ja, ko, ar, hi, bn — no casing, only Latin
+  acronyms and CamelCase count).
+  **No language is hardcoded in the source any more — adding one is a single JSON key.**
+- **Per-language soft anchors on the MCP path**, taken from the raw text.
+- `tests/conftest.py` isolates the test scripts from pytest collection; `pyproject.toml` gains
+  `[tool.pytest.ini_options]`; `pytest-asyncio` joins the `dev` extra.
+- **84 tests pass** — the suite was previously unrunnable.
+
+⚠️ **Breaking:** the cache key format changed. The entries already in `db/cache.db` were written with
+the old normalisation and will never be read again (TTL 30 days, or `DELETE FROM cache; VACUUM;`).
+
+✅ **SWAP DONE — 2026-10-24.** IcyCache was renamed from CacheForge. The **universal multi-upstream gateway** is now the **single active service on `:8080`**, and the historical server holds the MCP layer.
+
+
+</details>
+
 > - `src/server.py` → **the gateway** (18 upstreams in `config/icycache.gateway.json`: OmniRoute, LM Studio, Ollama, OpenAI, Anthropic, NVIDIA, Groq, Cerebras, OpenRouter, Kilo, Nous, Copilot, AI Gateway, HuggingFace, Google AI Studio, LLM7.io, Mistral, Cloudflare).
 > - `src/mcp_server.py` → **the MCP layer** (SSE `:8081`, Streamable HTTP `:8084`, stdio).
 > - Both start together via `tray.py`; `:8080` is the single entry point for all LLM traffic.
@@ -77,9 +99,8 @@
 
 # 🔥 IcyCache — Universal LLM Gateway with local cache
 
-<p align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/MlkBlk-IT/main/assets/mlkblk-banner-v5.svg" width="100%" alt="IcyCache — Malik Belkacemi · MLKBLK-IT" /></p>
+<p align="center"><img src="https://raw.githubusercontent.com/MlkBlk-IT/MlkBlk-IT/main/assets/mlkblk-banner-v8.svg" width="100%" alt="IcyCache — Malik Belkacemi · MLKBLK-IT" /></p>
 
-[![version](https://img.shields.io/badge/v0.6.0-ea4335?style=for-the-badge&labelColor=0b1f4d)](https://github.com/MlkBlk-IT/icycache/releases) [![PyPI](https://img.shields.io/pypi/v/icycache?style=flat-square&logo=pypi)](https://pypi.org/project/icycache/) [![npm](https://img.shields.io/npm/v/@mlkblkit/icycache?style=flat-square&logo=npm)](https://www.npmjs.com/package/@mlkblkit/icycache) [![GitHub stars](https://img.shields.io/github/stars/MlkBlk-IT/icycache?style=flat-square)](https://github.com/MlkBlk-IT/icycache/stargazers) ![README views](https://hits.sh/github.com/MlkBlk-IT/icycache.svg?label=README%20views) [![M8ven Score](https://m8ven.ai/badge/mcp/mlkblk-it-mcp-cacheforge-16d3le)](https://m8ven.ai/mcp/mlkblk-it-mcp-cacheforge-16d3le?s=readme)
 
 > **"Forge the cache, not the answer."**
 > HTTP gateway that sits between **any client** and **any upstream** (local or cloud),
