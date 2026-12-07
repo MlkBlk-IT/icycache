@@ -13,6 +13,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC = PROJECT_ROOT / "src"
 sys.path.insert(0, str(SRC))
 
+# Resolution de la config semantique (source UNIQUE).
+from icy_semantic import resolve_semantic_cfg  # noqa: E402
+
+# Chemin d'un fichier proprietaire INEXISTANT : force le fallback gateway.
+NONEXISTENT_CFG = Path("Z:/__icycache_absent__/semantic_cache.json")
+
 _TMP = tempfile.mkdtemp(prefix="icycache_elig_")
 _CFG = Path(_TMP) / "gateway.json"
 _DB = Path(_TMP) / "cache.db"
@@ -94,16 +100,20 @@ def test_unreadable_temperature_is_refused():
 
 
 # ------------------------------------------------- propriete / precedence ----
+# La resolution vit dans icy_semantic.resolve_semantic_cfg (source UNIQUE, utilisee
+# par la gateway ET par le serveur MCP). Avant, elle etait dupliquee dans
+# server.py avec des defauts differents de mcp_server.py : les deux surfaces ne
+# voyaient pas les memes reglages.
 def test_semantic_is_opt_in_by_default(monkeypatch):
     """Sans fichier proprietaire ni env : le cache semantique reste DESACTIVE."""
     monkeypatch.delenv("SEMANTIC_ENABLED", raising=False)
-    cfg = server._resolve_semantic_cfg({})
+    cfg = resolve_semantic_cfg({}, config_file=NONEXISTENT_CFG)
     assert cfg["semantic_enabled"] is False
 
 
 def test_semantic_env_overrides_config(monkeypatch):
     monkeypatch.setenv("SEMANTIC_ENABLED", "true")
-    cfg = server._resolve_semantic_cfg({"enable_semantic": False})
+    cfg = resolve_semantic_cfg({"enable_semantic": False}, config_file=NONEXISTENT_CFG)
     assert cfg["semantic_enabled"] is True
 
 
@@ -111,7 +121,7 @@ def test_semantic_gateway_flag_is_only_a_fallback(monkeypatch):
     """Le flag de la config gateway ne sert QUE si le fichier proprietaire
     ne definit pas la cle : aucune valeur n'est ecrasee en silence."""
     monkeypatch.delenv("SEMANTIC_ENABLED", raising=False)
-    cfg = server._resolve_semantic_cfg({"enable_semantic": True})
+    cfg = resolve_semantic_cfg({"enable_semantic": True}, config_file=NONEXISTENT_CFG)
     assert cfg["semantic_enabled"] is True
 
 

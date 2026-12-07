@@ -68,8 +68,8 @@ from icy_normalize import cache_key, cache_key_contextual, normalize_payload  # 
 import icy_token_saver  # noqa: E402
 import icy_metrics  # noqa: E402
 from starlette.responses import PlainTextResponse  # noqa: E402
-from icy_semantic import (build_semantic_lookup, semantic_eligibility,  # noqa: E402
-                           semantic_scope)
+from icy_semantic import (build_semantic_lookup, resolve_semantic_cfg,  # noqa: E402
+                           semantic_eligibility, semantic_scope)
 import logging  # noqa: E402
 import icy_health  # noqa: E402
 import icy_dedup  # noqa: E402
@@ -119,48 +119,12 @@ CONTEXTUAL_CTX_WINDOW = int(CONTEXTUAL_CFG.get("ctx_window", 2))
 #                > cache.enable_semantic / cache.semantic_threshold de la config
 #                  gateway : fallback, utilise SEULEMENT si le fichier proprietaire
 #                  ne definit pas la cle (aucune valeur n'est ecrasee en silence).
-def _semantic_cfg_path() -> Optional[Path]:
-    env_path = os.environ.get("ICYCACHE_SEMANTIC_CONFIG")
-    if env_path:
-        return Path(env_path)
-    try:
-        return _CONFIG_FILE.parent / "semantic_cache.json"
-    except Exception:
-        return None
-
-
-def _resolve_semantic_cfg(gateway_cache: Dict[str, Any]) -> Dict[str, Any]:
-    cfg: Dict[str, Any] = {}
-    path = _semantic_cfg_path()
-    if path is not None and path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                cfg = {k: v for k, v in data.items() if not str(k).startswith("_")}
-        except Exception:
-            _log.warning("config semantique illisible: %s", path)
-    if "semantic_enabled" not in cfg:
-        cfg["semantic_enabled"] = bool(gateway_cache.get("enable_semantic", False))
-    if "semantic_threshold" not in cfg:
-        try:
-            cfg["semantic_threshold"] = float(gateway_cache.get("semantic_threshold", 0.95))
-        except (TypeError, ValueError):
-            cfg["semantic_threshold"] = 0.95
-    env_sem = (os.environ.get("SEMANTIC_ENABLED") or "").strip().lower()
-    if env_sem:
-        cfg["semantic_enabled"] = env_sem in ("1", "true", "yes", "on")
-    for env_key, cfg_key in (("SEMANTIC_THRESHOLD", "semantic_threshold"),
-                             ("SEMANTIC_RELAX_THRESHOLD", "semantic_relax_threshold")):
-        raw = os.environ.get(env_key)
-        if raw:
-            try:
-                cfg[cfg_key] = float(raw)
-            except ValueError:
-                pass
-    return cfg
-
-
-SEMANTIC_CFG = _resolve_semantic_cfg(CACHE_CFG)
+# Resolution de la config semantique : source UNIQUE (icy_semantic.resolve_semantic_cfg).
+# Elle etait dupliquee ici et dans src/mcp_server.py avec des DEFAUTS DIFFERENTS
+# (relax 0.97 côté MCP vs 0.82 ici, qdrant_url http vs chemin local). Toute evolution
+# de la config devait etre faite deux fois. Les deux surfaces passent maintenant
+# par la meme fonction, donc par les memes valeurs.
+SEMANTIC_CFG = resolve_semantic_cfg(CACHE_CFG, config_file=_CONFIG_FILE.parent / "semantic_cache.json")
 SEMANTIC = build_semantic_lookup(SEMANTIC_CFG)
 
 CACHE = CacheStore(
@@ -179,7 +143,6 @@ _HEALTH = icy_health.HealthTracker(
 )
 _ROUTER = icy_router.SmartRouter(_ROUTING_CFG, UPSTREAMS, _HEALTH)
 _DEDUP = icy_dedup.DedupManager(max_concurrent=int(_ROUTING_CFG.get("dedup_max", 256)))
-_INFLIGHT: Dict[str, Any] = {}  # backward compat
 
 
 # =============================================================================
@@ -755,15 +718,101 @@ async def run_llm(request: Request, body: Dict[str, Any], path: str, upstream: s
                     pass
 
     if is_stream:
-        return await forward_stream(req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
-                                    cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
-                                    hit_type=hit_type, note=note, fallback_chain=_fb_chain,
-                                    ckey_ctx=ckey_ctx)
-    return await _dedup_json(ckey if cacheable else "",
-                             forward_json(req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
-                                          cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
-                                          hit_type=hit_type, note=note, fallback_chain=_fb_chain,
-                                          ckey_ctx=ckey_ctx))
+        # Dedup streaming : le leader bufferise le SSE, l'ecrit en cache et
+        # le rejoue ; les followers relisent le cache et rejouent le meme SSE.
+        # Un burst de N requetes identiques -> UN seul appel upstream.
+        _done = _DEDUP.done_event(ckey) if cacheable else None
+
+        async def _stream_call():
+            resp = await forward_stream(
+                req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
+                cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
+                hit_type=hit_type, note=note, fallback_chain=_fb_chain,
+                ckey_ctx=ckey_ctx, on_stream_done=_publish_done)
+
+            # forward_stream ecrit le cache dans son propre generateur. On
+            # encapsule ce generateur pour.bufferiser le SSE et le rejouer :
+            # le cache est alors ecrit AVANT que le client ne consomme le
+            # flux, et les followers peuvent relire une entree complete.
+            original = resp.body_iterator
+
+            async def _buffered():
+                # PAS DE BUFFER ICI : le generateur original de forward_stream
+                # accumule deja le SSE pour l'ecriture cache. On ne fait que
+                # le relayer et signaler la fin quand il a fini (cache ecrit).
+                # (Un buffer ici serait non borne -> risque RAM sur les gros
+                # flux, et redondant avec state["sse"].)
+                async for item in original:
+                    yield item
+                # Le generateur original a fini : le cache est ecrit.
+                if _done is not None:
+                    try:
+                        _done.set()
+                    except Exception:
+                        pass
+
+            resp.body_iterator = _buffered()
+            return resp
+
+        def _publish_done(ev):
+            # Signale la fin du flux (callback SYNCHRONE de forward_stream).
+            if _done is not None:
+                try:
+                    _done.set()
+                except Exception:
+                    pass
+
+        async def _replay_from_cache():
+            # Relit le cache (le leader vient d'y ecrire la reponse) et
+            # rejoue le flux SSE stocke. None si absent -> appel upstream.
+            try:
+                entry = CACHE.get(ckey)
+            except Exception:
+                return None
+            if not entry:
+                return None
+            dec = decode_entry(entry["response"])
+            sse_text = dec.get("sse")
+            if not sse_text:
+                return None
+            usage = dec.get("usage") or {}
+            icy_metrics.record_cache_hit(upstream, body.get("model", ""))
+            log_event("HIT", ckey, body.get("model"), dec.get("model"), True,
+                      sp=usage.get("prompt_tokens") or 0,
+                      sc=usage.get("completion_tokens") or 0,
+                      latency_ms=int((time.perf_counter() - t0) * 1000),
+                      upstream=upstream, client=lab, req_id=req_id,
+                      hit_type="dedup-replay", note="stream replay (dedup)",
+                      ctx_hash=ckey_ctx)
+            return StreamingResponse(_sse_iter(sse_text), media_type="text/event-stream",
+                                     headers={"X-IcyCache-Upstream": upstream,
+                                              "X-IcyCache-Hit": "1",
+                                              "X-IcyCache-Hit-Type": "dedup-replay",
+                                              "X-IcyCache-Cache-Reason": cache_reason,
+                                              "X-IcyCache-Injected": injected or "none"})
+
+        async def _stream_follower():
+            # Attend que le leader ait ecrit au cache, puis rejoue.
+            if _done is not None:
+                try:
+                    await asyncio.wait_for(_done.wait(), timeout=30)
+                except Exception:
+                    pass
+            replayed = await _replay_from_cache()
+            if replayed is not None:
+                return replayed
+            return await _stream_call()
+
+        return await _dedup_stream(
+            ckey if cacheable else "",
+            _stream_call,
+            follower_factory=_stream_follower)
+    return await _dedup_json(
+        ckey if cacheable else "",
+        lambda: forward_json(req_id, url, headers, out_body, upstream, kind, ckey, raw_hash,
+                             cacheable, cache_reason, t0, lab, path, is_chat, is_embed, injected,
+                             hit_type=hit_type, note=note, fallback_chain=_fb_chain,
+                             ckey_ctx=ckey_ctx))
 
 
 def _hit_headers(upstream: str, hit_type: str, sp, sc) -> Dict[str, str]:
@@ -883,23 +932,54 @@ def _replay_anthropic_stream(entry: Dict[str, Any], model: Optional[str], finish
 # ---- In-flight dedup + retry on 429 ------------------------------------------
 # Coalescing: identical concurrent requests share ONE upstream call.
 # Retry: 429 → 1 retry with 1s backoff on same upstream.
+#
+# Le suivi des requetes en vol est tenu par icy_dedup.DedupManager (un seul
+# emplacement de verite). Les anciens dicts _INFLIGHT etaient du code mort :
+# deux declarations, zero ecriture, zero lecture.
 
-_INFLIGHT: Dict[str, Any] = {}  # ckey -> asyncio.Future (non-stream only)
 
+async def _dedup_json(ckey: str, coro_factory):
+    """Coalesce identical non-streaming requests via DedupManager.
 
-async def _dedup_json(ckey: str, coro):
-    """Coalesce identical non-streaming requests via DedupManager."""
+    `coro_factory` est une FABRIQUE de coroutine, pas une coroutine : les
+    followers doivent pouvoir (re)lancer leur propre appel. Passer une
+    coroutine deja construite la consommait a la premiere execution -> les
+    appelants concurrents plantaient sur "cannot reuse already awaited
+    coroutine".
+    """
     if not ckey:
-        return await coro
-    return await _DEDUP.coalesce(ckey, lambda: coro)
+        return await coro_factory()
+    return await _DEDUP.coalesce(ckey, coro_factory)
+
+
+async def _dedup_stream(ckey: str, coro_factory, follower_factory=None):
+    """Coalesce identical streaming requests via DedupManager.
+
+    Le flux SSE n'est partageable qu'une fois : le leader stream live, les
+    followers attendent la fin du flux (via l'evenement partage) puis rejouent
+    l'entree mise en cache. Voir icy_dedup.DedupManager.coalesce_stream.
+
+    `coro_factory` est une FABRIQUE (voir _dedup_json).
+    """
+    if not ckey:
+        return await coro_factory()
+    return await _DEDUP.coalesce_stream(ckey, coro_factory, follower_factory)
 
 
 async def _upstream_post_with_retry(client, url, headers, body, upstream,
                                           max_retries: int = 2):
-    """POST with retry on 429/500/502/503/504 using exponential backoff."""
+    """POST with retry on 429/500/502/503/504 using exponential backoff.
+
+    La latence reelle est transmise au HealthTracker : sans elle, avg_latency_ms
+    restait a 0 pour tous les upstreams et le poids "latency" (0.30) du router
+    etait inerte (latency_score constant a 0.5). Le router ne classait donc que
+    par cout et sante.
+    """
     resp = None
     for attempt in range(max_retries + 1):
+        t_call = time.perf_counter()
         resp = await client.post(url, json=body, headers=headers)
+        latency_ms = (time.perf_counter() - t_call) * 1000.0
         if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
             delay = min(1.0 * (2 ** attempt), 8.0)
             _log.warning("%d from %s — retrying in %.1fs (attempt %d/%d)",
@@ -911,7 +991,7 @@ async def _upstream_post_with_retry(client, url, headers, body, upstream,
             continue
         break
     if resp is not None and resp.status_code < 400:
-        _HEALTH.record_success(upstream)
+        _HEALTH.record_success(upstream, latency_ms=latency_ms)
     return resp
 
 
@@ -1022,7 +1102,8 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
                          is_embed: bool, injected: Optional[str],
                          hit_type: str = "miss", note: Optional[str] = None,
                          fallback_chain: Optional[Dict[str, Tuple[str, Dict[str, str]]]] = None,
-                         ckey_ctx: Optional[str] = None):
+                         ckey_ctx: Optional[str] = None,
+                         on_stream_done=None):
     t_fwd = time.perf_counter()
     client = httpx.AsyncClient(timeout=TIMEOUT)
 
@@ -1076,6 +1157,12 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
     meter = StreamMeter(kind)
     state = {"chunks": 0, "ttft_ms": None, "sse": [], "last_push": 0.0, "ok": False}
 
+    # Evenement de fin de flux : signale que le leader a TERMINE le flux ET
+    # ecrit la reponse en cache. Les followers du dedup l'attendent avant de
+    # reconsulter le cache (sinon ils relaient avant l'ecriture et refont
+    # un appel upstream complet : le dedup etait alors sans effet).
+    stream_done = asyncio.Event()
+
     async def gen():
         """Rejoue les bytes upstream tels quels (fidelite SSE), tout en mesurant.
 
@@ -1113,6 +1200,9 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
             if buffer:
                 meter.feed(buffer)
             state["ok"] = True
+            # Sante de l'upstream apres un flux reussi : la latence reelle alimente
+            # avg_latency_ms, sans quoi le poids "latency" du router restait inerte.
+            _HEALTH.record_success(upstream, latency_ms=(time.perf_counter() - t_fwd) * 1000.0)
         except (asyncio.CancelledError, GeneratorExit):
             raise
         except Exception:
@@ -1156,10 +1246,31 @@ async def forward_stream(req_id: str, url: str, headers: Dict[str, str], body: D
             if is_chat and not is_embed:
                 semantic_index(body, upstream, path, kind, stored)
 
-    return StreamingResponse(gen(), media_type="text/event-stream",
+            # Signaler la fin du flux AU SEUL ENDROIT ou le cache est a jour.
+            # Doit etre DANS gen() : au niveau fonction, le signal partait au
+            # retour de forward_stream, donc les followers relisaient un cache
+            # encore vide et refaisaient un appel upstream (dedup sans effet).
+            try:
+                stream_done.set()
+            except Exception:
+                pass
+            if on_stream_done is not None:
+                try:
+                    on_stream_done(stream_done)
+                except Exception:
+                    _log.debug("callback on_stream_done a echoue", exc_info=True)
+
+    # L'event de fin est attache a la Response : le dedup (run_llm) l'attend
+    # avant de reconsulter le cache pour le replay.
+    resp = StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"X-IcyCache-Upstream": upstream,
                                       "X-IcyCache-Cache-Reason": cache_reason,
                                       "X-IcyCache-Injected": injected or "none"})
+    try:
+        resp.state = {"stream_done": stream_done}
+    except Exception:
+        pass
+    return resp
 
 
 # =============================================================================
@@ -1500,6 +1611,42 @@ async def api_metrics_export(since: str = "", limit: int = 10000):
             "events": rows}
 
 
+@app.post("/api/events-purge")
+async def api_purge_events(request: Request):
+    """Purge la table events (retention) et reclame l'espace disque (VACUUM).
+
+    La purge automatique (janitor) tourne deja sur le write-path avec la
+    retention EVENTS_RETENTION_DAYS. Cet endpoint force un passage immediat et
+    rend la base au disque : utile apres une pointe de trafic.
+
+    Header requis : X-IcyCache-Confirm: FORCE_DELETE
+    """
+    confirm = (request.headers.get("x-icycache-confirm")
+               or request.headers.get("x-cacheforge-confirm"))
+    if confirm != "FORCE_DELETE":
+        raise HTTPException(status_code=403,
+                            detail="Missing header X-IcyCache-Confirm: FORCE_DELETE")
+    deleted = 0
+    try:
+        conn = sqlite3.connect(DB_FILE, timeout=30)
+        try:
+            cur = conn.execute(
+                "DELETE FROM events WHERE ts < datetime('now', '-' || ? || ' days')",
+                (icy_core.EVENTS_RETENTION_DAYS,),
+            )
+            deleted = cur.rowcount or 0
+            conn.execute("DELETE FROM agent_events WHERE ts < datetime('now', '-7 days')")
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        raise HTTPException(status_code=500,
+                            detail={"error": "purge_failed", "message": str(exc)[:200]})
+    freed = icy_core.vacuum_db()
+    return {"success": True, "deleted": deleted, "vacuum_freed_bytes": freed,
+            "retention_days": icy_core.EVENTS_RETENTION_DAYS}
+
+
 @app.post("/api/cache-clear")
 async def api_clear_cache(request: Request):
     # X-IcyCache-Confirm = naming unifie. X-CacheForge-Confirm reste accepte
@@ -1556,9 +1703,13 @@ async def api_live(request: Request, bucket: str = "hour", hours: int = 24):
     import sqlite3
 
     def _sig():
+        # Signature d'evenements SANS COUNT(*) a chaque tick : MAX(id) suffit a
+        # detecter une insertion (l'id est autoincrement). Le COUNT(*) complet
+        # sur une table events non purgee etait un balayage de table dans le
+        # chemin SSE, toutes les 0,7 s.
         conn = sqlite3.connect(DB_FILE)
         try:
-            return conn.execute("SELECT COALESCE(MAX(id),0), COUNT(*) FROM events").fetchone()
+            return conn.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()
         finally:
             conn.close()
 

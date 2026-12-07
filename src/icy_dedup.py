@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 _log = logging.getLogger("IcyCache.dedup")
@@ -32,6 +33,12 @@ class DedupManager:
 
     def __init__(self, max_concurrent: int = 256):
         self._inflight: Dict[str, asyncio.Future] = {}
+        # Registre partage des evenements de FIN DE FLUX, par cle.
+        # Le leader y publie son event ; les followers l'attendent avant de
+        # reconsulter le cache. Necessaire parce que le cache n'est ecrit
+        # qu'APRES la fin du streaming : un follower qui relit trop tot
+        # trouve une cache vide et refait un appel upstream complet.
+        self._done_events: Dict[str, asyncio.Event] = {}
         self._lock = asyncio.Lock()
         self._max = max_concurrent
         self._dedup_count = 0
@@ -53,6 +60,11 @@ class DedupManager:
             if key in self._inflight:
                 _log.info("DEDUP hit key=%s", key[:8])
                 self._dedup_count += 1
+                try:
+                    from icy_metrics import record_dedup
+                    record_dedup()
+                except Exception:
+                    pass
                 return await asyncio.shield(self._inflight[key])
 
             if len(self._inflight) >= self._max:
@@ -75,38 +87,89 @@ class DedupManager:
             async with self._lock:
                 self._inflight.pop(key, None)
 
+    def done_event(self, key: str) -> asyncio.Event:
+        """Evenement de fin de flux PARTAGE par cle (leader -> followers).
+
+        L'evenement est set par le leader APRES le CACHE.set : un follower
+        qui attend cet evenement sait que la reponse est en cache et peut
+        la rejouer sans appel upstream.
+
+        Un SEUL event par cle : leader et followers doivent partager le meme
+        objet, sinon le follower attend un event que personne ne set.
+        """
+        ev = self._done_events.get(key)
+        if ev is None:
+            ev = asyncio.Event()
+            self._done_events[key] = ev
+        return ev
+
+
     async def coalesce_stream(
         self,
         key: str,
         coro_factory: Callable[[], Awaitable[Any]],
+        follower_factory: Optional[Callable[[], Awaitable[Any]]] = None,
     ) -> Any:
         """Coalesce une requete streaming.
 
-        Le streaming est different: on ne peut pas partager un flux SSE live
-        entre plusieurs consumers. Strategy:
-        1. Le premier appelant lance la requete et stream normalement.
-        2. Les autres attendent que le streaming soit complete, puis
-           recoivent le resultat (replay du cache si available, sinon
-           refont la requete - mais le dedup a au moins evite le burst initial).
+        Le streaming ne peut PAS partager un flux SSE live : un generateur
+        asynchrone n'est consommable qu'une seule fois. Partager l'objet
+        StreamingResponse lui-meme aurait donc casse le second client (il
+        recevait un flux vide).
 
-        Pour simplicite et correctesse, le streaming dedup utilise la meme
-        logique que JSON: les attendeurs recoivent le meme objet Response.
-        Le Replay se fait via le cache (L1) si le premier a fini de stocker.
+        Strategie retenue :
+          1. Le leader (premier appelant) stream normalement en direct.
+          2. Les followers attendent la fin du leader, puis appellent
+             `replay_factory` : il reconsulte le CACHE et sert la reponse
+             mise en cache par le leader (replay SSE depuis l'entree cachee).
+             Si le replay echoue ou si la reponse n'etait pas cacheable,
+             le follower retombe sur `coro_factory` (appel upstream propre).
+
+        L'effet net : un burst de N requetes identiques declenche UN seul
+        appel upstream (le leader) ; les followers sont servis par le cache.
+        C'est le seul schema correct sans bufferiser les flux en memoire.
         """
         if not key:
             return await coro_factory()
 
+        leader = None
         async with self._lock:
             if key in self._inflight:
                 _log.info("DEDUP stream hit key=%s", key[:8])
                 self._dedup_count += 1
-                return await asyncio.shield(self._inflight[key])
-
-            if len(self._inflight) >= self._max:
+                try:
+                    from icy_metrics import record_dedup
+                    record_dedup()
+                except Exception:
+                    pass
+                leader = self._inflight.get(key)
+            elif len(self._inflight) >= self._max:
                 return await coro_factory()
+            else:
+                fut: asyncio.Future = asyncio.get_event_loop().create_future()
+                self._inflight[key] = fut
+                # Pas d'event placeholder ici : l'event de fin de flux est
+                # publie par le LEADER (publish_done_event). Un placeholder
+                # serait attendu par les followers alors que le leader
+                # remplacerait l'event : ils attendraient un event jamais set.
 
-            fut: asyncio.Future = asyncio.get_event_loop().create_future()
-            self._inflight[key] = fut
+        if leader is not None:
+            # Attendre la fin du leader (sans hold du lock).
+            try:
+                await asyncio.shield(leader)
+            except Exception:
+                pass
+            # Le follower attend la fin REELLE du flux leader (donc l'ecriture
+            # cache) via l'evenement partage, puis rejoue depuis le cache.
+            # Sans cette attente, il relait le cache avant l'ecriture et
+            # refaisait un appel upstream complet : le dedup sans effet.
+            if follower_factory is not None:
+                try:
+                    return await follower_factory()
+                except Exception:
+                    _log.debug("DEDUP stream follower failed", exc_info=True)
+            # Pas de follower_factory -> appel propre.
+            return await coro_factory()
 
         try:
             result = await coro_factory()
@@ -120,6 +183,9 @@ class DedupManager:
         finally:
             async with self._lock:
                 self._inflight.pop(key, None)
+            # NE PAS purger _done_events ici : le leader vient de RENDRE la
+            # Response, mais son flux n'est pas encore consomme et le cache
+            # n'est pas encore ecrit. Les followers ont besoin de l'event..
 
     def stats(self) -> dict:
         return {

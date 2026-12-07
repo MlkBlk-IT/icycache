@@ -122,8 +122,7 @@
   "cache": {
     "db_path": "db/cache.db",
     "max_entries": 50000,
-    "enable_semantic": false,
-    "semantic_threshold": 0.95,
+    "_semantic_note": "Le cache semantique est configure dans config/semantic_cache.json (source de VERITE). Les cles enable_semantic / semantic_threshold ci-dessous ne sont plus ecrites ici : leur presence creait une contradiction silencieuse (la gateway annoncait 0.85 / desactive alors que 0.75 / actif s'appliquaient reellement). Elles restent acceptees comme FALLBACK si le fichier proprietaire ne definit pas la cle. Resolution unique : src/icy_semantic.py::resolve_semantic_cfg().",
     "ttl_seconds": 604800,
     "cache_when_temperature_unset": true,
     "embeddings_ttl_seconds": 604800,
@@ -280,8 +279,7 @@
     "file": "logs/app.log",
     "max_size_mb": 10
   },
-  "enable_semantic": true,
-  "semantic_threshold": 0.85,
+  "_semantic_root_removed": "enable_semantic / semantic_threshold ont ete retires de la RACINE de cette config : elles dupliquaient (et contredisaient) la section cache et config/semantic_cache.json. Source de verite : config/semantic_cache.json. Resolution : src/icy_semantic.py::resolve_semantic_cfg().",
   "token_saver": {
     "enabled": true,
     "compress_tools": true,

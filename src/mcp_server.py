@@ -100,7 +100,7 @@ import icy_normalize
 # DELTA-002: résilience upstream + cache sémantique + tools registry
 from upstream_client import ResilientUpstream, UpstreamError
 try:
-    from icy_semantic import normalize_numbers as _norm_nums, SemanticStore, Embedder, accepts as _sem_accepts, index_async as _sem_index, extract_soft as _sem_extract_soft
+    from icy_semantic import normalize_numbers as _norm_nums, SemanticStore, Embedder, accepts as _sem_accepts, index_async as _sem_index, extract_soft as _sem_extract_soft, resolve_semantic_cfg
 except ImportError:
     _norm_nums = lambda t: t
     SemanticStore = None
@@ -108,13 +108,20 @@ except ImportError:
     _sem_accepts = None
     _sem_index = None
     _sem_extract_soft = None
+    resolve_semantic_cfg = None
 
-# Load semantic cache config (opt-in, default off)
+# Load semantic cache config : source UNIQUE (icy_semantic.resolve_semantic_cfg).
+# Avant, ce module resolvait la config a la main avec des DEFAUTS DIFFERENTS de la
+# gateway (relax 0.97 vs 0.82) et un qdrant_url par defaut HTTP alors que la config
+# reelle est un chemin local : les deux surfaces ne voyaient PAS les memes reglages.
 _SEM_CFG_FILE = PROJECT_ROOT / "config" / "semantic_cache.json"
-_SEM_CFG = json.loads(_SEM_CFG_FILE.read_text(encoding="utf-8")) if _SEM_CFG_FILE.exists() else {}
-SEMANTIC_ENABLED = os.environ.get("SEMANTIC_ENABLED", "").lower() == "true" or _SEM_CFG.get("semantic_enabled", False)
-SEMANTIC_THRESHOLD = float(os.environ.get("SEMANTIC_THRESHOLD") or _SEM_CFG.get("semantic_threshold", 0.95))
-SEMANTIC_RELAX = float(os.environ.get("SEMANTIC_RELAX_THRESHOLD") or _SEM_CFG.get("semantic_relax_threshold", 0.97))
+if resolve_semantic_cfg is not None:
+    _SEM_CFG = resolve_semantic_cfg(None, config_file=_SEM_CFG_FILE)
+else:
+    _SEM_CFG = json.loads(_SEM_CFG_FILE.read_text(encoding="utf-8")) if _SEM_CFG_FILE.exists() else {}
+SEMANTIC_ENABLED = bool(_SEM_CFG.get("semantic_enabled", False))
+SEMANTIC_THRESHOLD = float(_SEM_CFG.get("semantic_threshold", 0.95))
+SEMANTIC_RELAX = float(_SEM_CFG.get("semantic_relax_threshold", 0.82))
 
 # Load tools registry (DELTA-001 application)
 _TOOLS_REG_FILE = PROJECT_ROOT / "config" / "tools_registry.json"
@@ -127,7 +134,9 @@ _sem_store = None
 _sem_embedder = None
 if SEMANTIC_ENABLED and SemanticStore:
     try:
-        _sem_store = SemanticStore(_SEM_CFG.get("qdrant_url", "http://127.0.0.1:6333"))
+        # qdrant_url : chemin local (Qdrant embedded) par defaut, comme la gateway.
+        # L'ancien defaut HTTP pointait vers un service absent -> store toujours muet.
+        _sem_store = SemanticStore(_SEM_CFG.get("qdrant_url", "D:/IcyCache/db/qdrant_local"))
         _sem_embedder = Embedder(
             _SEM_CFG.get("semantic_embed_url", "http://127.0.0.1:1234"),
             model=_SEM_CFG.get("semantic_embed_model"),

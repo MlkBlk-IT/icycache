@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -25,6 +26,10 @@ from icy_normalize import system_digest  # noqa: F401
 from icy_lang import extract_soft  # noqa: F401
 
 logger = logging.getLogger("icycache.semantic")
+
+# Fichier de config principal (pour localiser semantic_cache.json a cote).
+# La config gateway est injectee par l'appelant via resolve_semantic_cfg().
+_CONFIG_FILE = os.environ.get("ICYCACHE_CONFIG") or "config/icycache.gateway.json"
 
 # --- Pool d'indexation (borne) ----------------------------------------------
 # Avant : UN THREAD par reponse (4 568 threads pour 5 088 requetes mesurees).
@@ -275,7 +280,8 @@ def index_async(store: SemanticStore, embedder: Embedder, sig: str,
 # =============================================================================
 import hashlib  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
-from typing import Any, Dict, Tuple  # noqa: E402
+from typing import Any, Dict, Optional, Tuple  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 # Champs de generation qui changent la reponse : ils font partie du scope.
 # Source UNIQUE : icy_normalize.GEN_FIELDS (importe ci-dessus).
@@ -408,6 +414,94 @@ class SemanticLookup:
                 pass  # indexation echouee -> sans grave
 
         submit_index(_job)
+
+
+# =============================================================================
+# RESOLUTION DE CONFIG (source UNIQUE)
+# =============================================================================
+# La resolution du cache semantique etait dupliquee entre src/server.py
+# (gateway HTTP) et src/mcp_server.py (serveur MCP) avec des DEFAUTS
+# DIFFERENTS (0.95/0.97 côté MCP vs 0.75/0.82 côté gateway) et un fallback
+# qdrant_url different (http://127.0.0.1:6333 vs chemin local). Toute evolution
+# de la config devait etre faite DEUX FOIS : bombe a retardement.
+#
+# Precedence EXPLICITE (identique pour les deux surfaces) :
+#   env SEMANTIC_ENABLED / SEMANTIC_THRESHOLD / SEMANTIC_RELAX_THRESHOLD
+#     > fichier proprietaire semantic_cache.json
+#       > section "cache" de icycache.gateway.json (fallback, cle par cle)
+#
+# Aucune valeur n'est ecrasee en silence : le fallback gateway ne s'applique
+# QUE si le fichier proprietaire ne definit pas la cle.
+# =============================================================================
+SEMANTIC_ENV_KEYS = ("SEMANTIC_ENABLED", "SEMANTIC_THRESHOLD", "SEMANTIC_RELAX_THRESHOLD")
+
+
+def _semantic_cfg_path() -> Optional[Path]:
+    """Chemin du fichier proprietaire. Env ICYCACHE_SEMANTIC_CONFIG prioritaire."""
+    env_path = os.environ.get("ICYCACHE_SEMANTIC_CONFIG")
+    if env_path:
+        return Path(env_path)
+    try:
+        return Path(_CONFIG_FILE).parent / "semantic_cache.json"
+    except Exception:
+        return None
+
+
+def resolve_semantic_cfg(gateway_cache: Optional[Dict[str, Any]] = None,
+                         config_file: Optional[str] = None) -> Dict[str, Any]:
+    """Resout la config semantique. Meme resultat pour TOUTES les surfaces.
+
+    Args:
+        gateway_cache: section "cache" de la config gateway (fallback).
+        config_file: chemin du fichier proprietaire (defaut: a cote de la config
+            gateway). Permet a un appelant (mcp_server) de pointer explicitement.
+
+    Retourne un dict normalise avec les cles attendues par SemanticLookup :
+    semantic_enabled, semantic_threshold, semantic_relax_threshold,
+    semantic_embed_url, semantic_embed_model, qdrant_url,
+    semantic_promote_to_exact.
+    """
+    cfg: Dict[str, Any] = {}
+
+    path = Path(config_file) if config_file else _semantic_cfg_path()
+    if path is not None and path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg = {k: v for k, v in data.items() if not str(k).startswith("_")}
+        except Exception:
+            logger.warning("config semantique illisible: %s", path)
+
+    # Fallback gateway : uniquement si la cle n'est PAS definie par le fichier
+    # proprietaire. Aucune valeur du fichier proprietaire n'est ecrasee.
+    gw = gateway_cache or {}
+    if "semantic_enabled" not in cfg:
+        cfg["semantic_enabled"] = bool(gw.get("enable_semantic", False))
+    if "semantic_threshold" not in cfg:
+        try:
+            cfg["semantic_threshold"] = float(gw.get("semantic_threshold", 0.95))
+        except (TypeError, ValueError):
+            cfg["semantic_threshold"] = 0.95
+    if "semantic_relax_threshold" not in cfg:
+        try:
+            cfg["semantic_relax_threshold"] = float(gw.get("semantic_relax_threshold", 0.82))
+        except (TypeError, ValueError):
+            cfg["semantic_relax_threshold"] = 0.82
+
+    # Env : prioritaire sur tout le reste.
+    env_sem = (os.environ.get("SEMANTIC_ENABLED") or "").strip().lower()
+    if env_sem:
+        cfg["semantic_enabled"] = env_sem in ("1", "true", "yes", "on")
+    for env_key, cfg_key in (("SEMANTIC_THRESHOLD", "semantic_threshold"),
+                             ("SEMANTIC_RELAX_THRESHOLD", "semantic_relax_threshold")):
+        raw = os.environ.get(env_key)
+        if raw:
+            try:
+                cfg[cfg_key] = float(raw)
+            except ValueError:
+                pass
+
+    return cfg
 
 
 def build_semantic_lookup(cfg: Dict[str, Any], store=None, embedder=None):

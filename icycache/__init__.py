@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.7.0"
 
 _HERE = Path(__file__).resolve().parent
 

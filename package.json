@@ -1,6 +1,6 @@
 {
   "name": "icycache",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "IcyCache - universal LLM gateway with a local cache. I see cache, I burn cache.",
   "license": "MIT",
   "repository": {

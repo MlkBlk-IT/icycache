@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 from collections import deque
 from datetime import datetime, timezone
+from typing import Optional, Tuple
 
 logger = logging.getLogger("IcyCache.core")
 
@@ -97,6 +98,22 @@ EVENT_NEW_COLS = {"upstream": "TEXT", "client": "TEXT", "cached_tokens": "INTEGE
                   "cache_write_tokens": "INTEGER", "hit_type": "TEXT", "note": "TEXT",
                   "ctx_hash": "TEXT"}
 
+# --- Retention des evenements -------------------------------------------------
+# La table events grossissait sans limite (5 088 lignes / 33,9 Mo de base en
+# octobre 2026, aucun TTL, aucun VACUUM) et /api/live y faisait un COUNT(*) a
+# chaque tick (0,7 s) : un balayage complet de table dans le chemin SSE.
+#
+# Retention : EVENTS_RETENTION_DAYS jours (defaut 30). Janitor periodique
+# (EVENTS_JANITOR_INTERVAL_S, defaut 300 s) sur le write-path, comme le cache.
+# Le compteur d'evenements est MAINTENU en memoire : plus de COUNT(*) a chaque tick.
+EVENTS_RETENTION_DAYS = int(os.environ.get("ICYEVENTS_RETENTION_DAYS", "30"))
+EVENTS_JANITOR_INTERVAL_S = float(os.environ.get("ICYEVENTS_JANITOR_INTERVAL_S", "300"))
+EVENTS_MAX_ROWS = int(os.environ.get("ICYEVENTS_MAX_ROWS", "500000"))
+
+_events_last_janitor = 0.0
+_events_count = None  # compteur maintenu (lazy), None = a initialiser
+_events_lock = threading.Lock()
+
 
 def init_db(db_file=None):
     """Cree/complete le schema (cache, events, agent_events, tool_cache).
@@ -149,6 +166,106 @@ def init_db(db_file=None):
 init_db()
 
 
+# === RETENTION / JANITOR EVENTS ===
+def events_count() -> int:
+    """Nombre d'evenements (compteur maintenu, pas de COUNT(*) a chaque appel)."""
+    global _events_count
+    if _events_count is None:
+        try:
+            conn = _db()
+            _events_count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] or 0
+            conn.close()
+        except Exception:
+            return 0
+    return _events_count
+
+
+def events_signature() -> Tuple[int, int]:
+    """(dernier id, nombre) pour detecter un nouvel evenement sans COUNT(*)."""
+    global _events_count
+    try:
+        conn = _db()
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id),0), COUNT(*) FROM events"
+        ).fetchone()
+        conn.close()
+        if row:
+            _events_count = row[1] or 0
+            return int(row[0] or 0), int(row[1] or 0)
+    except Exception:
+        pass
+    return 0, events_count()
+
+
+def _events_janitor(conn) -> None:
+    """Purge par retention + plafond de lignes. Appele sous _events_lock.
+
+    Le VACUUM est fait HORS du transaction d'ecriture et seulement si la base a
+    reellement grossi : VACUUM est bloquant (ecrit toute la base), il ne doit pas
+    partir sur chaque purge.
+    """
+    global _events_last_janitor, _events_count
+
+    now = time.monotonic()
+    if now - _events_last_janitor < EVENTS_JANITOR_INTERVAL_S:
+        return
+    _events_last_janitor = now
+
+    deleted = 0
+    try:
+        cur = conn.execute(
+            "DELETE FROM events WHERE ts < datetime('now', '-' || ? || ' days')",
+            (EVENTS_RETENTION_DAYS,),
+        )
+        deleted = cur.rowcount or 0
+    except Exception:
+        logger.debug("events retention purge failed", exc_info=True)
+
+    # Plafond dur de lignes : on garde les plus recents.
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] or 0
+        if total > EVENTS_MAX_ROWS:
+            excess = total - EVENTS_MAX_ROWS
+            conn.execute(
+                "DELETE FROM events WHERE id IN "
+                "(SELECT id FROM events ORDER BY id ASC LIMIT ?)", (excess,)
+            )
+            deleted += excess
+    except Exception:
+        logger.debug("events max-rows purge failed", exc_info=True)
+
+    if deleted:
+        _events_count = max(0, (events_count() if _events_count is not None else 0) - deleted)
+
+    # agent_events : meme problematique (croissance non bornee), retention plus courte.
+    try:
+        conn.execute(
+            "DELETE FROM agent_events WHERE ts < datetime('now', '-7 days')"
+        )
+    except Exception:
+        logger.debug("agent_events retention purge failed", exc_info=True)
+
+
+def vacuum_db() -> int:
+    """VACUUM de la base. Retourne le nombre d'octets liberes (0 si rien)."""
+    path = Path(DB_FILE)
+    try:
+        before = path.stat().st_size
+    except OSError:
+        return 0
+    try:
+        conn = sqlite3.connect(DB_FILE, timeout=30)
+        conn.execute("VACUUM")
+        conn.close()
+    except Exception:
+        logger.warning("VACUUM failed", exc_info=True)
+        return 0
+    try:
+        return max(0, before - path.stat().st_size)
+    except OSError:
+        return 0
+
+
 def log_event(kind, h, model_req, model_real, stream, pt=None, ct=None, sp=0, sc=0,
               latency_ms=None, ttft_ms=None, upstream=None, client=None,
               cached_tokens=None, cache_write_tokens=None, req_id=None,
@@ -160,6 +277,7 @@ def log_event(kind, h, model_req, model_real, stream, pt=None, ct=None, sp=0, sc
     distincts rencontres, donc (requetes - distinct) = hits contextuels
     possibles sur le trafic reel.
     """
+    global _events_count
     try:
         conn = _db()
         conn.execute(
@@ -169,8 +287,13 @@ def log_event(kind, h, model_req, model_real, stream, pt=None, ct=None, sp=0, sc
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (kind, h, model_req, model_real, int(bool(stream)), pt, ct, sp, sc, latency_ms, ttft_ms,
              upstream, client, cached_tokens, cache_write_tokens, hit_type, note, ctx_hash))
+        # Retention : purge periodique hors du chemin chaud (comme le cache).
+        with _events_lock:
+            _events_janitor(conn)
         conn.commit()
         conn.close()
+        if _events_count is not None:
+            _events_count += 1
     except Exception:
         logger.exception("events insert failed")
     hub.publish({"type": "final", "id": req_id, "ts": utc_iso(), "kind": kind, "upstream": upstream,

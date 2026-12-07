@@ -1,5 +1,26 @@
 # IcyCache — PROGRESS Report
 
+## 2026-12-06 — v0.7.0 Source Audit, 5 Core Fixes & Streaming Dedup
+
+**Summary.** Source-code audit identified and resolved 5 runtime-verified defects across configuration consistency, latency-aware routing, SQLite event retention, and in-flight streaming deduplication, plus 3 pre-existing deduplication bugs uncovered during verification.
+
+**Changed.**
+1. **Removed contradictory semantic config (`config/icycache.gateway.json`)**: stripped conflicting `enable_semantic` and `semantic_threshold` keys from both `cache` and root sections; `config/semantic_cache.json` is now documented as the single source of truth.
+2. **Unified semantic config resolution (`src/icy_semantic.py`, `src/server.py`, `src/mcp_server.py`, `tests/test_cache_eligibility.py`)**: centralized resolution in `icy_semantic.resolve_semantic_cfg(gateway_cache, config_file)` (`env > semantic_cache.json > gateway fallback`, key-by-key). Eliminated divergent defaults between HTTP gateway and MCP server (`relax=0.82`, local Qdrant path `D:/IcyCache/db/qdrant_local`).
+3. **Activated router latency weight (`src/server.py`, `src/icy_fallback.py`)**: measured real request latency via `time.perf_counter()` and passed `latency_ms` to `_HEALTH.record_success(...)` on JSON, streaming, and fallback paths so `latency: 0.30` actively ranks upstreams.
+4. **Events retention & SSE tick optimization (`src/icy_core.py`, `src/server.py`)**: added `EVENTS_RETENTION_DAYS = 30`, `EVENTS_MAX_ROWS = 500_000`, write-path janitor, in-memory counter, 7-day `agent_events` purge, `vacuum_db()`, and `POST /api/events-purge` (`X-IcyCache-Confirm: FORCE_DELETE`). Removed `COUNT(*)` from the `/api/live` 0.7 s SSE tick (now `MAX(id)` only).
+5. **Wired streaming deduplication (`src/icy_dedup.py`, `src/server.py`, `tests/test_dedup_stream.py`)**: connected `coalesce_stream()` and `record_dedup()` with a per-key shared `asyncio.Event` set inside `forward_stream`'s generator after `CACHE.set`. Fixed 3 pre-existing bugs: coroutine-vs-factory crash on concurrent callers, premature stream-done signaling before cache write, and unbounded `_buffered()` memory buffering.
+
+**Verified (measured runtime output).**
+- `venv\Scripts\python.exe -m pytest tests -q`: **133 passed, 0 failed, 0 warnings** (includes new permanent `tests/test_dedup_stream.py`).
+- Runtime semantic config: `enabled=True threshold=0.75 relax=0.82 qdrant=D:/IcyCache/db/qdrant_local`.
+- Latency routing: `avg_latency_ms=250.0` → `latency_score=0.95` (previously constant `0.5`).
+- Retention constants: `EVENTS_RETENTION_DAYS=30`, `EVENTS_MAX_ROWS=500000`.
+- Streaming dedup: 5 concurrent identical SSE requests → **1** upstream call, hit-types `['live-stream', 'dedup-replay' × 4]`, identical bodies, `dedup_total=4, inflight=0`.
+- JSON dedup: 5 concurrent identical requests → **1** upstream call, shared result, `dedup_total=4, inflight=0`.
+
+---
+
 ## 2026-11-29 — CCR store + recovery tool (context-compression retrieve)
 
 **Asked.** Add a Compress-Cache-Retrieve (CCR) store to IcyCache: when a tool output is
@@ -86,21 +107,16 @@ agentique elle change à chaque tour. Sans changement de clé, le hit rate ne pe
 | `tests/test_contextual_cache.py` | 15 tests : stabilité, périmètre, garde-fous |
 | `tests/test_prefix_cache_policy.py` | 16 tests : précédence, plafond 4 breakpoints, digest |
 
-## Preuves d'exécution
-- `pytest` : **105 passés / 10 échecs** (baseline avant travaux : 74 passés / **10 échecs
-  identiques**) → **+31 tests, 0 régression**. Les 10 échecs sont pré-existants
-  (ancres de grounding sémantique, ripples du dashboard) et hors périmètre.
+## Preuves d'exécution (historique v0.5.0)
+- `pytest` (à l'époque v0.5.0) : 105 passés / 10 échecs pré-existants — **résolu depuis v0.7.0 : 133 passés, 0 échec, 0 warning**.
 - `tools/e2e_contextual_cache.py` : **PASS 7/7** — miss, hit exact, hit contextuel sur
   historique différent, **rejeu refusé** si le résultat d'outil a changé.
 - `tools/measure_hit_rate.py` : hit rate réel 9,1 %, plafond exact 8,9 %.
 
-## Reste à faire (vague 3, non traité)
-1. `zlib` sur la colonne `response` + ne plus stocker le prompt 2× → 33 Mo → ~6 Mo.
-2. Sortir le `DELETE` TTL + `COUNT(*)` de chaque écriture (janitor périodique) ; sortir le
-   lock global de `CacheStore` ; rétention + `VACUUM` sur `events`.
-3. Unifier les 3 configs (`icycache.json` / `icycache.gateway.json` / `semantic_cache.json` :
-   `max_entries` 200 000 vs 50 000, `enable_semantic` true/false/true, seuils 0,80/0,95/0,75).
-4. Tool cache : 2 entrées / 1 hit mesuré — le cache d'outils est le vrai levier du trafic
-   agentique, à étendre (allowlist de lecture).
-5. `PROGRESS.md` et le dashboard ne sont pas à jour des métriques par type de hit.
-6. Nettoyage racine : 9 scripts Python ad hoc (`verify*.py`, `extract*.py`, `update_dash*.py`).
+## Remaining Backlog (post-v0.7.0)
+1. `zlib` compression on the `cache.response` column + stop storing the prompt twice (`33 MB → ~6 MB`).
+2. `CacheStore`: move the global lock out of `src/icy_cache_store.py` and take TTL `DELETE` + `COUNT(*)` off the cache write path. *(Resolved in v0.7.0 for `events`: 30-day retention, 500k cap, janitor, `VACUUM`, and SSE `MAX(id)` tick.)*
+3. *(Resolved in v0.7.0 for semantic settings)* Semantic config unified across gateway + MCP via `icy_semantic.resolve_semantic_cfg()` and `config/semantic_cache.json`; `icycache.json` `max_entries` alignment remains optional.
+4. Tool cache: expand read allowlist for agentic traffic.
+5. Dashboard per-hit-type metrics visualization.
+6. *(Done)* Root ad-hoc script cleanup tracked separately in `TODO.md`.

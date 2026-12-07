@@ -89,7 +89,9 @@ async def execute_with_fallback(
 
         for attempt in range(max_retries + 1):
             try:
+                t_call = time.perf_counter()
                 response, error = await request_fn(upstream)
+                _latency_ms = (time.perf_counter() - t_call) * 1000.0
 
                 if error is not None:
                     last_error = error
@@ -123,12 +125,13 @@ async def execute_with_fallback(
 
                 # Succes!
                 if response is not None and response.status_code < 400:
-                    health.record_success(upstream)
+                    health.record_success(upstream, latency_ms=_latency_ms)
                     return response, upstream, None
 
                 # Status non-retryable (4xx autre que 429): retourner tel quel
                 if response is not None:
-                    health.record_success(upstream)  # pas une erreur de sante
+                    # Pas une erreur de sante, mais la latence reste un signal de routing.
+                    health.record_success(upstream, latency_ms=_latency_ms)
                     return response, upstream, None
 
             except Exception as e:

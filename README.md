@@ -8,6 +8,7 @@
 
 <p>
   <a href="https://github.com/MlkBlk-IT/icycache/releases"><img src="https://img.shields.io/github/v/release/MlkBlk-IT/icycache?style=for-the-badge&logo=github&label=Release&labelColor=0b1f4d&color=4285f4" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Tests-133_passing-34a853?style=for-the-badge&labelColor=0b1f4d" alt="133 tests passing" />
   <img src="https://img.shields.io/badge/License-MIT-34a853?style=for-the-badge&labelColor=0b1f4d" alt="MIT License" />
   <img src="https://img.shields.io/badge/Anchors-24_Languages-fbbc04?style=for-the-badge&labelColor=0b1f4d" alt="24 Languages" />
   <a href="https://github.com/MlkBlk-IT/icycache/releases"><img src="https://img.shields.io/github/downloads/MlkBlk-IT/icycache/total?style=for-the-badge&logo=github&label=Downloads&labelColor=0b1f4d&color=34a853" alt="Downloads" /></a>
@@ -112,6 +113,18 @@ the old normalisation and will never be read again (TTL 30 days, or `DELETE FROM
 
 ---
 
+## What's new in v0.7.0 (2026-12-06)
+
+| Area | Change |
+|------|--------|
+| **Single-source semantic config** | Removed contradictory `enable_semantic` / `semantic_threshold` keys from `config/icycache.gateway.json` (both `cache` and root). Unified resolution across `src/server.py` and `src/mcp_server.py` via `icy_semantic.resolve_semantic_cfg()` (`env > config/semantic_cache.json > gateway fallback`, aligned `relax=0.82` and local Qdrant path). |
+| **Latency-aware routing active** | Measured real upstream latency (`time.perf_counter()`) and passed `latency_ms` to `_HEALTH.record_success()` across JSON, streaming, and fallback paths (`src/server.py`, `src/icy_fallback.py`). The router's `latency: 0.30` weight now ranks upstreams (`250.0 ms` → `latency_score=0.95`, previously constant `0.5`). |
+| **Events retention & SSE tick** | Added 30-day retention (`EVENTS_RETENTION_DAYS=30`), 500k row cap (`EVENTS_MAX_ROWS=500000`), write-path janitor, 7-day `agent_events` purge, `vacuum_db()`, and `POST /api/events-purge` (`X-IcyCache-Confirm: FORCE_DELETE`). Removed `COUNT(*)` from `/api/live` 0.7 s SSE ticks (`MAX(id)` only). |
+| **Streaming deduplication** | Wired `DedupManager.coalesce_stream()` and `record_dedup()` using a per-key shared `asyncio.Event` set inside `forward_stream` after `CACHE.set`: 5 concurrent identical streams now trigger **1** upstream call (`1× live-stream` + `4× dedup-replay`). Fixed 3 pre-existing dedup bugs (coroutine-vs-factory crash, premature done signal, unbounded `_buffered()`). |
+| **Tests** | **133 passed, 0 failed, 0 warnings** (`pytest tests -q`), including new permanent `tests/test_dedup_stream.py`. |
+
+Full release history in [`CHANGELOG.md`](CHANGELOG.md) and [`PROGRESS.md`](PROGRESS.md).
+
 ## What's new — 2026-12-02 — CI workflow fix, registry transparency & ecosystem sync
 
 | Tag | Change | Evidence |
@@ -195,9 +208,10 @@ Full details in the notice at the top of this page and in the
 IcyCache attacks all four: normalization before hashing, SQLite cache with TTL, exportable metrics,
 and **a single entry point** for all LLM traffic.
 
-> **Semantic cache status:** implemented but **opt-in** (`semantic_enabled: false` by default). It needs an
-> embedding endpoint (LM Studio on `:1234`) and a Qdrant instance; when either is missing the cache
-> degrades silently to a miss instead of failing the request. See [`config/semantic_cache.json`](config/semantic_cache.json).
+> **Semantic cache status:** single source of truth is [`config/semantic_cache.json`](config/semantic_cache.json),
+> resolved identically by both the HTTP gateway and MCP server via `icy_semantic.resolve_semantic_cfg()`
+> (`env > semantic_cache.json > gateway fallback`). It needs an embedding endpoint (LM Studio on `:1234`)
+> and a Qdrant store (local embedded path by default); when either is missing it degrades silently to a miss.
 
 ---
 
@@ -292,6 +306,7 @@ No **implicit** default in the code: without an explicit source, the request is 
 | `/api/metrics`, `/api/metrics/series`, `/api/metrics/export` | GET | Metrics (dashboard shapes) |
 | `/api/agent-events` | GET | Agent / tool-cache events |
 | `/api/cache-clear` | POST | Empty the cache — header `X-IcyCache-Confirm: FORCE_DELETE` |
+| `/api/events-purge` | POST | Purge old events (retention) & run `VACUUM` — header `X-IcyCache-Confirm: FORCE_DELETE` |
 | `/dashboard` | GET | Web dashboard (read-only) |
 
 **Confirmation headers:** `X-IcyCache-Confirm` (unified naming). The old `X-CacheForge-Confirm`
@@ -420,7 +435,7 @@ and checks that only IcyCache remains reachable.
 
 > **Published:** the repository, PyPI distribution and scoped npm package are available publicly.
 >
-> **Version lag:** PyPI (`icycache`) and npm (`@mlkblkit/icycache`) currently serve 0.3.2. v0.6.0 is released on GitHub; its registry publication is pending.
+> **Version lag:** PyPI (`icycache`) and npm (`@mlkblkit/icycache`) currently serve 0.3.2. v0.7.0 is released on GitHub; its registry publication is pending.
 > The Python package is `icycache`. The public npm package is scoped as **`@mlkblkit/icycache`**
 > because the unscoped name was unavailable; it exposes both `icycache` and `icycache-mcp`.
 
